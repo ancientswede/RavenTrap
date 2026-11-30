@@ -1493,7 +1493,7 @@ FW_MAX_KEYS = 100_000               # distinct address/day/protocol/port waiting
 FW_QUIET = 6 * 3600                 # on, and nothing for this long: a collection problem
 FW_MAX_SENDERS = 20
 FW_STARTED = time.time()            # a quiet log only counts from when this process started listening
-FW_STATS = ("kept", "allowed", "unparsed", "private", "rejected", "dropped")
+FW_STATS = ("kept", "allowed", "other", "unparsed", "private", "rejected", "dropped")
 FW_PROTO_NUM = {"1": "ICMP", "6": "TCP", "17": "UDP", "58": "ICMPV6", "132": "SCTP", "47": "GRE"}
 FW_PROTO_RE = re.compile(r"[A-Za-z0-9-]{1,12}")
 FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|PROTO|DPT)=([^\s\]]{1,64})")
@@ -1584,6 +1584,8 @@ def fw_cef(t):
         kv.setdefault(k, v.replace("\\=", "="))
     if kv.get("deviceDirection") == "1" or kv.get("UNIFIdirection", "").lower() == "outgoing":
         return "allowed"                                      # outbound (CEF 1, UniFi "outgoing"): not someone knocking
+    if "proto" not in kv and "dpt" not in kv:
+        return "other"                                        # not about a connection: a login, a setting changed, a client
     if "src" not in kv:
         return None
     act = kv.get("act", "") + " " + parts[5]
@@ -1607,8 +1609,8 @@ def fw_parse(text):
             r = None
         if r is None:
             continue
-        if r == "allowed":
-            return ("allowed",)
+        if r in ("allowed", "other"):
+            return (r,)
         src, proto, port = r
         if not proto or port is None:
             return ("unparsed",)
@@ -8580,7 +8582,7 @@ def fw_card(flash):
             state += ('<div class="sp-notice"><b>Lines arrive from <span class=mono>%s</span>, which is not an allowed sender.</b>'
                       '<p>Last %s. If that is your router, add it above.</p></div>' % (esc(str(rej[0])[:45]), esc(ago(float(rej[1])))))
         if stats:
-            parts = [("kept", "knocks kept"), ("allowed", "skipped as allowed traffic"), ("private", "from LAN addresses, skipped"),
+            parts = [("kept", "knocks kept"), ("allowed", "skipped as allowed or outgoing traffic"), ("other", "other events, skipped"), ("private", "from LAN addresses, skipped"),
                      ("unparsed", "not understood"), ("rejected", "from other senders, not read"), ("dropped", "over the rate limit")]
             state += '<p class="sp-help">Today (UTC): %s.</p>' % esc(", ".join("%s %s" % (num(int(stats.get(k) or 0)), t) for k, t in parts if stats.get(k)))
         if sample and time.time() - float(sample[0]) < 86400:

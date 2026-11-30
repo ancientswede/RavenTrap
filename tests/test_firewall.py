@@ -47,6 +47,11 @@ class Parse(unittest.TestCase):
         for line in (UNIFI_ACCEPT, UNIFI_RET, PF_PASS, PF_OUT, MIKROTIK_ACCEPT, CEF_ALLOW, UNIFI_CEF_OUT):
             self.assertEqual(app.fw_parse(line), ("allowed",), line[:60])
 
+    def test_other_cef_events(self):
+        audit = ("CloudKey CEF:0|Ubiquiti|UniFi Network|11.0.99|546|Config Modified|5|UNIFIcategory=Audit UNIFIsettingsChanges=logging: true "
+                 "UNIFIadmin=UniFi User src=192.168.1.79 msg=UniFi User made a change")
+        self.assertEqual(app.fw_parse(audit), ("other",))
+
     def test_host_name_is_not_a_rule(self):
         # A router called "gw-a" or "allowance" is not an accept rule: only the [PREFIX] and whole words count.
         self.assertEqual(app.fw_parse(UNIFI_DROP.replace("UDM-Pro", "gw-A"))[0], "knock")
