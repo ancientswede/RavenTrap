@@ -213,6 +213,10 @@ class SettingsForm(unittest.TestCase):
         self.assertIn('id="firewall"', html)
         self.assertIn("not an allowed sender", html)
         self.assertNotIn("<script>x", html)
+        self.assertIn('class="fw-sample"', html)
+        with self.con:                                # a line from before this start is not shown: it may be read by now
+            self.con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_sample',?)", (json.dumps([app.FW_STARTED - 60, "old line"]),))
+        self.assertNotIn("old line", app.v_settings())
         self.assertNotIn("192.168.1.<i>", html)
 
     def test_quiet_is_a_problem(self):

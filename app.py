@@ -8587,8 +8587,9 @@ def fw_card(flash):
             parts = [("kept", "knocks kept"), ("allowed", "skipped as allowed or outgoing traffic"), ("other", "other events, skipped"), ("private", "from LAN addresses, skipped"),
                      ("unparsed", "not understood"), ("rejected", "from other senders, not read"), ("dropped", "over the rate limit")]
             state += '<p class="sp-help">Today (UTC): %s.</p>' % esc(", ".join("%s %s" % (num(int(stats.get(k) or 0)), t) for k, t in parts if stats.get(k)))
-        if sample and time.time() - float(sample[0]) < 86400:
-            state += ('<details><summary>Last line not understood</summary><pre class="mono small wrap">%s</pre>'
+        # Only lines from since this start: after an update that reads them, an old sample would only confuse.
+        if sample and float(sample[0]) >= FW_STARTED and time.time() - float(sample[0]) < 86400:
+            state += ('<details><summary>Last line not understood</summary><pre class="fw-sample">%s</pre>'
                       '<p class="sp-help">If it is a blocked connection, open an issue with this line (remove your own addresses first).</p></details>'
                       % esc(str(sample[1])[:1000]))
     howto = ('<details><summary>Set up the router</summary><p class="sp-help">Send the log by syslog (UDP) to <span class=mono>%s</span>, port '
@@ -9267,6 +9268,7 @@ CSS += (".sbar{display:flex;gap:2px;height:8px;margin:12px 0 4px}.sbar i{display
         ".nw{white-space:nowrap}.ft{margin-top:3px}.ioc-more summary{cursor:pointer;color:var(--accent);font-family:system-ui,sans-serif}"
         ".nav-n{margin-left:6px;padding:0 6px;border-radius:9px;font-size:11px;background:var(--accent2);color:var(--accent);font-variant-numeric:tabular-nums}"
         "nav a.on .nav-n{background:var(--panel)}.wrap{overflow-wrap:anywhere}"
+        ".fw-sample{white-space:pre-wrap;overflow-wrap:anywhere;max-height:16em;overflow:auto;font-size:12px}"
         ".newhead{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}.newhead h1{margin-bottom:2px}.newhead p{margin:0 0 14px}"
         ".newact{display:flex;gap:8px;align-items:center}.newact form{margin:0}"
         "@media (max-width:1000px){.kpis{grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}.kpi{grid-column:span 2;padding:10px;min-width:0}"
