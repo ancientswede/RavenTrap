@@ -26,7 +26,7 @@ ENV HUGINN_BASE=/data HUGINN_BIND=0.0.0.0 HUGINN_PORT=8095 HOME=/data \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 USER huginn
 VOLUME /data
-EXPOSE 8095
+EXPOSE 8095 5514/udp
 
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 CMD ["python3", "/app/healthcheck.py"]
 

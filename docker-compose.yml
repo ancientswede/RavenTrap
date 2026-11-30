@@ -10,6 +10,8 @@ services:
     env_file: .env
     ports:
       - "${HUGINN_WEB_PORT:-8095}:8095"
+      # Firewall log (Settings, Firewall log; docs/firewall-log.md): uncomment to let your router send syslog here.
+      # - "5514:5514/udp"
     volumes:
       - huginn-data:/data
     read_only: true

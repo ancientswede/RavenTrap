@@ -270,6 +270,26 @@ for ip in list(ips) + ["192.0.2.%d" % (200 + k) for k in range(6)]:
                 ids_alerts.append(("ids:demo%d" % n_ids, rnd_ts(6), ip, sid, sev, sig, cat, "TCP", port))
 app.store_ids(con, ids_alerts)
 app.set_meta(con, "hp_ids", json.dumps({"on": True, "rules": NOW - 9 * 3600, "at": NOW}))
+# 13b. Firewall log (1.1): made-up router knocks on closed ports, from some attackers and many addresses only the router saw.
+# Its own random source, so every other part of the demo stays as it was.
+RF = random.Random(61)
+FW_PORTS = [("TCP", 23, 9), ("TCP", 22, 7), ("TCP", 3389, 6), ("TCP", 445, 5), ("TCP", 8080, 5), ("TCP", 5555, 3), ("TCP", 6379, 3),
+            ("TCP", 1433, 2), ("TCP", 9200, 2), ("TCP", 2375, 2), ("TCP", 37215, 2), ("TCP", 52869, 1), ("UDP", 5060, 3),
+            ("UDP", 161, 2), ("UDP", 1900, 2), ("UDP", 123, 1), ("ICMP", 0, 3)]
+fwbuf = app.FwBuffer()
+fw_only = ["198.51.100.%d" % k for k in range(150, 250)] + ["203.0.113.%d" % k for k in range(100, 180)]
+for ip in [i for i in ips if RF.random() < 0.4] + [i for i in fw_only if i not in ips]:
+    for _ in range(RF.randint(1, 6)):
+        proto, port, _w = RF.choices(FW_PORTS, weights=[w for *_x, w in FW_PORTS])[0]
+        ts = NOW - RF.uniform(0, 6.5) * 86400
+        key = (ip, app.utc_day(ts), proto, port)
+        row = fwbuf.rows.setdefault(key, [0, ts, ts])
+        row[0] += RF.randint(1, 40)
+        row[1], row[2] = min(row[1], ts), max(row[2], ts)
+fwbuf.stats["kept"] = sum(r[0] for r in fwbuf.rows.values())
+fwbuf.newest = NOW - 40
+app.set_meta(con, "fw", json.dumps({"on": True, "port": 5514, "senders": ["192.168.1.1/32"], "keep": 90, "bl": False, "bl_min": 20, "since": NOW - 7 * 86400}))
+app.fw_store(con, fwbuf, NOW)
 # The honeypot's own report (hp-export ##STATUS), so Settings shows the switches instead of "not reported".
 app.set_meta(con, "hp_status", json.dumps({"at": NOW, "items": {"patch:goodbye": True, "option:goodbye": False, "option:suricata": True,
                                                                "running:suricata": True}}))

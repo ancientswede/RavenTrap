@@ -48,6 +48,7 @@ A honeypot **invites attacks on purpose**. Done wrong, a port forward gives stra
 - **Blocklists** for your firewalls: plain text, nftables, ipset, MikroTik or CSV, filtered by score and age, plus a separate C2 list.
 - **Captured malware** analysed statically (type, architecture, embedded addresses, which family it looks like), never executed.
 - **Campaigns:** one botnet shows up as one group, by command script, SSH client, web attack or IDS rule.
+- **Firewall log (optional):** your router sends its log of blocked connections by syslog, and you see who knocks on ports you never opened. Works with UniFi, OPNsense, pfSense, MikroTik, OpenWrt and any Linux router.
 - **A honeypot that looks real:** personas with planted bait, and a tag for anyone who reads or uses it.
 - **Credentials, search, engagement and "new this week"** across the whole history.
 - **Alerts and monitoring:** ntfy, a Prometheus endpoint with a [Grafana dashboard](https://grafana.com/grafana/dashboards/26093-huginn/), and JSON logs. All optional.
@@ -83,6 +84,7 @@ RavenTrap also comes as a **Debian package** and a **Docker image**. All of it, 
 | [Install](docs/install.md) | Requirements, quick start, Debian package, Docker, manual install, ports to forward |
 | [Personas, bait and the web trap](docs/honeypot.md) | How the honeypot looks real, and how RavenTrap sees who takes the bait |
 | [Using the blocklists](docs/blocklists.md) | Feed formats, firewall examples, the score |
+| [Firewall log](docs/firewall-log.md) | Your router's blocked connections by syslog: setup for UniFi, OPNsense, pfSense, MikroTik, OpenWrt and Linux |
 | [Notifications, IDS, DNS and metrics](docs/integrations.md) | ntfy, Suricata, your own DNS resolver, Prometheus/Grafana, JSON logs |
 | [Running RavenTrap](docs/operations.md) | Updating, database backups, logs and disk space, uninstall, demo, commands |
 | [Configuration](docs/configuration.md) | Every setting in `.env` |
