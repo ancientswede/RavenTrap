@@ -1500,7 +1500,8 @@ FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|PROTO|DPT)=([^\s\]]{1,64})")
 FW_RULE_TAG = re.compile(r"\[([A-Za-z][^\]\s]{0,63})\]")         # "[WAN_IN-2000-A]"; "[ 123.45]" kernel times start otherwise
 FW_TAG_ALLOWED = re.compile(r"(?:^|[-_])(?:A|RET)(?:[-_]|$)")       # UniFi/EdgeOS: -A accept, -RET return; -D drop, -R reject
 FW_MIKROTIK = re.compile(r"proto ([A-Za-z0-9-]{1,12})(?: \([^)]{0,60}\))?, (\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?)(?::(\d{1,5}))?->")
-FW_CEF_KV = re.compile(r"(?:^|\s)(src|dpt|proto|act|deviceDirection|UNIFIdirection)=((?:\\=|[^\s=])+)")
+FW_CEF_KV = re.compile(r"(?:^|\s)(src|sourceAddress|UNIFIsrcIp|UNIFIsrcClientIp|dpt|destinationPort|proto|act|deviceDirection|UNIFIdirection)=((?:\\=|[^\s=])+)")
+FW_CEF_SRC = ("src", "sourceAddress", "UNIFIsrcIp", "UNIFIsrcClientIp")      # UniFi 11 writes the source only in its own field
 FW_ALLOWED_WORD = re.compile(r"(?i)\b(?:accept(?:ed)?|allow(?:ed)?|pass(?:ed)?|permit(?:ted)?)\b")
 
 
@@ -1584,15 +1585,16 @@ def fw_cef(t):
         kv.setdefault(k, v.replace("\\=", "="))
     if kv.get("deviceDirection") == "1" or kv.get("UNIFIdirection", "").lower() == "outgoing":
         return "allowed"                                      # outbound (CEF 1, UniFi "outgoing"): not someone knocking
-    if "proto" not in kv and "dpt" not in kv:
+    if "proto" not in kv and "dpt" not in kv and "destinationPort" not in kv:
         return "other"                                        # not about a connection: a login, a setting changed, a client
-    if "src" not in kv:
+    src = next((kv[k] for k in FW_CEF_SRC if k in kv), None)
+    if not src:
         return None
     act = kv.get("act", "") + " " + parts[5]
     if FW_ALLOWED_WORD.search(act) and not re.search(r"(?i)\b(?:block|drop|deny|reject)", act):
         return "allowed"
     proto = fw_proto(kv.get("proto"))
-    return kv["src"], proto, fw_port(proto, kv.get("dpt"))
+    return src, proto, fw_port(proto, kv.get("dpt") or kv.get("destinationPort"))
 
 
 FW_PARSERS = (fw_filterlog, fw_cef, fw_iptables, fw_mikrotik)

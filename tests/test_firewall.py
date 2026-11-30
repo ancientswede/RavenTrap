@@ -31,6 +31,11 @@ UNIFI_CEF_OUT = ("Nov 30 08:15:29 CloudKey CEF:0|Ubiquiti|UniFi Network|11.0.99|
                  "UNIFIpolicyName=Drop Invalid Traffic UNIFIpolicyType=Firewall UNIFIdirection=outgoing src=192.168.1.50 dst=203.0.113.1")
 UNIFI_CEF_IN = UNIFI_CEF_OUT.replace("UNIFIdirection=outgoing src=192.168.1.50 dst=203.0.113.1",
                                      "UNIFIdirection=incoming src=203.0.113.16 dst=198.51.100.1").replace("dpt=443", "dpt=22")
+UNIFI11_IN = ("Nov 30 08:33:11 CloudKey CEF:0|Ubiquiti|UniFi Network|11.0.99|203|Blocked by Firewall|4|UNIFIcategory=Security "
+              "UNIFIsite=Default UNIFIhost=CloudKey+ proto=TCP spt=16021 dpt=8443 act=blocked app=Other UNIFIrisk=low "
+              "UNIFIpolicyName=Block All UNIFIpolicyType=Firewall UNIFIdirection=local deviceInboundInterface=WAN dst=198.51.100.1 "
+              "UNIFIsrcClientIp=203.0.113.17 UNIFIsrcZone=External UNIFIdstZone=Gateway msg=Blocked")
+UNIFI11_LAN = UNIFI11_IN.replace("UNIFIsrcClientIp=203.0.113.17", "UNIFIsrcClientIp=192.168.1.65")
 CEF_ALLOW = CEF.replace("Blocked by Firewall", "Allowed by Firewall").replace("act=blocked", "act=allowed")
 
 
@@ -40,7 +45,8 @@ class Parse(unittest.TestCase):
                            (ICMP_ERR, ("knock", "203.0.113.9", "ICMP", 0)), (PF4, ("knock", "203.0.113.10", "TCP", 22)),
                            (PF4_5424, ("knock", "203.0.113.11", "UDP", 1900)), (PF6, ("knock", "2001:db8::5", "TCP", 8443)),
                            (MIKROTIK, ("knock", "203.0.113.12", "TCP", 8291)), (MIKROTIK_ICMP, ("knock", "203.0.113.13", "ICMP", 0)),
-                           (CEF, ("knock", "203.0.113.15", "TCP", 23)), (UNIFI_CEF_IN, ("knock", "203.0.113.16", "TCP", 22))):
+                           (CEF, ("knock", "203.0.113.15", "TCP", 23)), (UNIFI_CEF_IN, ("knock", "203.0.113.16", "TCP", 22)),
+                           (UNIFI11_IN, ("knock", "203.0.113.17", "TCP", 8443))):
             self.assertEqual(app.fw_parse(line), want, line[:60])
 
     def test_allowed_traffic_is_skipped(self):
@@ -51,6 +57,7 @@ class Parse(unittest.TestCase):
         audit = ("CloudKey CEF:0|Ubiquiti|UniFi Network|11.0.99|546|Config Modified|5|UNIFIcategory=Audit UNIFIsettingsChanges=logging: true "
                  "UNIFIadmin=UniFi User src=192.168.1.79 msg=UniFi User made a change")
         self.assertEqual(app.fw_parse(audit), ("other",))
+        self.assertEqual(app.fw_parse(UNIFI11_LAN), ("private",))
 
     def test_host_name_is_not_a_rule(self):
         # A router called "gw-a" or "allowance" is not an accept rule: only the [PREFIX] and whole words count.
