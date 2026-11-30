@@ -35,7 +35,11 @@ The ports you see are the ones the router blocked, so port forwards to the honey
 
 The menus move between versions, so look for "remote syslog", "remote logging" or "SIEM".
 
-**UniFi.** In UniFi Network, find the remote syslog or SIEM server setting, enter the RavenTrap address and port `5514`, and turn on logging for the firewall rule (or policy) that blocks the internet. Older gateways send iptables lines, newer ones may send CEF: both work.
+**UniFi** (tested with Network 11 and a UXG Pro). CyberSecure, Traffic Logging: Activity Logging = **SIEM Server**, server = RavenTrap address, port `5514`, and tick **Debug Logs**. Then turn on syslog logging on the Block All policies (at least External to Gateway and External to Internal).
+
+- Without Debug Logs, UniFi only sends its CEF events, and those leave out nearly all blocks from the internet: you see your own clients, not the knockers. Debug Logs makes the gateway send its own log, where every blocked packet is.
+- Allow **both** addresses as senders: the controller (Cloud Key or console) sends the CEF events, the gateway sends its own log from its address on RavenTrap's network.
+- Debug Logs also sends the gateway's other system messages. RavenTrap counts them as other events and skips them.
 
 **OPNsense.** System, Settings, Logging, Remote: add a target (UDP, RavenTrap address, port `5514`) with the application **filter (filterlog)**. Make sure the default deny rule logs (Firewall, Settings, Advanced: log packets matched from the default block rules).
 

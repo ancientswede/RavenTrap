@@ -68,8 +68,12 @@ class Parse(unittest.TestCase):
         self.assertEqual(app.fw_parse(UNIFI_DROP.replace("SRC=203.0.113.7", "SRC=127.0.0.1")), ("private",))
         self.assertEqual(app.fw_parse(UNIFI_DROP.replace("DPT=3389", "DPT=70000")), ("unparsed",))
         self.assertEqual(app.fw_parse(UNIFI_DROP.replace("SRC=203.0.113.7", "SRC=<script>")), ("private",))
-        for junk in ("", "hello", "filterlog: 1,2,3", "CEF:0|a|b", "IN= SRC=x PROTO=", "\x00" * 50, "proto TCP, ->", "A" * 20000):
+        for junk in ("filterlog: 1,2,3", "IN= SRC=x PROTO=", "kernel: [WAN] blocked something odd", "DPT=22 only"):
             self.assertEqual(app.fw_parse(junk), ("unparsed",), junk[:30])
+        # The rest of a router's syslog is not a firewall line at all.
+        for other in ("", "hello", "CEF:0|a|b", "\x00" * 50, "proto TCP, ->", "A" * 20000,
+                      "<30>Nov 30 11:01:47 UXGPro UXGPro unifi-dynamic-ipset[3282418]: Info: [Statistic] Version=1.0.0, Uptime=348h"):
+            self.assertEqual(app.fw_parse(other), ("other",), other[:30])
 
 
 class Senders(unittest.TestCase):
@@ -110,7 +114,7 @@ class Store(unittest.TestCase):
         return buf
 
     def test_counts_per_ip_day_port(self):
-        self.feed([UNIFI_DROP] * 5 + [PF4, PF_PASS, "nonsense"])
+        self.feed([UNIFI_DROP] * 5 + [PF4, PF_PASS, "kernel: blocked nonsense"])
         rows = self.con.execute("SELECT ip, proto, port, n FROM fw ORDER BY ip").fetchall()
         self.assertEqual([tuple(r) for r in rows], [("203.0.113.10", "TCP", 22, 1), ("203.0.113.7", "TCP", 3389, 5)])
         st = json.loads(app.get_meta(self.con, "fw_stats"))

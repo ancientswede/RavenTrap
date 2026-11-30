@@ -1598,6 +1598,9 @@ def fw_cef(t):
 
 
 FW_PARSERS = (fw_filterlog, fw_cef, fw_iptables, fw_mikrotik)
+# A line no parser takes is only "not understood" when it looks like a firewall line; the rest of a router's syslog
+# (daemons, DHCP, statistics: UniFi's Debug Logs send all of it) is "other", so the sample stays useful.
+FW_LOOKS = re.compile(r"(?i)\b(?:block(?:ed)?|drop(?:ped)?|deny|denied|reject(?:ed)?|firewall|filterlog)\b|\b(?:SRC|DPT|PROTO)=")
 
 
 def fw_parse(text):
@@ -1620,7 +1623,7 @@ def fw_parse(text):
         if not ip:
             return ("private",)                               # LAN, loopback, broken: not someone from outside
         return ("knock", ip, proto, port)
-    return ("unparsed",)
+    return ("unparsed",) if FW_LOOKS.search(t) else ("other",)
 
 
 def fw_settings(con=None):
@@ -8594,7 +8597,8 @@ def fw_card(flash):
                       % esc(str(sample[1])[:1000]))
     howto = ('<details><summary>Set up the router</summary><p class="sp-help">Send the log by syslog (UDP) to <span class=mono>%s</span>, port '
              '<span class=mono>%d</span>, and turn on logging only for the rule that blocks traffic from the internet.</p><ul class="sp-help">'
-             '<li><b>UniFi:</b> the remote syslog or SIEM server setting (the menu differs between versions), and logging on the rule that blocks the internet.</li>'
+             '<li><b>UniFi:</b> CyberSecure, Traffic Logging: SIEM Server with <b>Debug Logs</b> ticked (without it the blocks from the internet are left out), '
+             'and syslog logging on the Block All policies. Allow both the controller and the gateway as senders.</li>'
              '<li><b>OPNsense:</b> System, Settings, Logging, Remote: a target with the Firewall application. <b>pfSense:</b> Status, System Logs, Settings, '
              'Remote Logging: Firewall Events.</li>'
              '<li><b>MikroTik:</b> /system logging action add name=raventrap target=remote remote=%s remote-port=%d, '
