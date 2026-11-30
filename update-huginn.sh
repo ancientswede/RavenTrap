@@ -1,7 +1,7 @@
 #!/bin/bash
 # update-huginn.sh — update an installed Huginn from this repository folder (part of Huginn, AGPL-3.0-or-later).
 #
-#   cd Huginn && git pull && ./update-huginn.sh     update (backup first, rolls back by itself if it fails)
+#   cd RavenTrap && git pull && ./update-huginn.sh    update (backup first, rolls back by itself if it fails)
 #   ./update-huginn.sh --rollback                   go back to the version before the last update (code only)
 #   ./update-huginn.sh --rollback --with-db         ... and put back the database copy from before that update
 #

@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/banner.png" alt="RavenTrap: attacker intelligence for a homelab honeypot" width="100%"></h1>
 
-[![Tests](https://github.com/ancientswede/Huginn/actions/workflows/ci.yml/badge.svg)](https://github.com/ancientswede/Huginn/actions/workflows/ci.yml)
+[![Tests](https://github.com/ancientswede/RavenTrap/actions/workflows/ci.yml/badge.svg)](https://github.com/ancientswede/RavenTrap/actions/workflows/ci.yml)
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/ancientswede)
 
 **Attacker intelligence for a homelab honeypot.** RavenTrap pulls the logs from your honeypot, keeps the history, shows everything about every attacker IP on its own page, and turns it into blocklists your firewalls can fetch.
@@ -61,11 +61,11 @@ You need **two machines** (VMs or LXC containers, Debian 12 or 13): an isolated 
 
 ```bash
 # 1. On the honeypot
-apt-get install -y git && git clone https://github.com/ancientswede/Huginn.git && cd Huginn
+apt-get install -y git && git clone https://github.com/ancientswede/RavenTrap.git && cd RavenTrap
 ./install-honeypot.sh
 
 # 2. On the RavenTrap machine
-apt-get install -y git && git clone https://github.com/ancientswede/Huginn.git && cd Huginn
+apt-get install -y git && git clone https://github.com/ancientswede/RavenTrap.git && cd RavenTrap
 ./install-huginn.sh --honeypot <honeypot IP>
 ```
 

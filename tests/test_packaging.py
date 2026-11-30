@@ -46,7 +46,7 @@ class Release(unittest.TestCase):
     def test_compose_file_needs_no_repository(self):
         text = open(os.path.join(self.out, "docker-compose.yml"), encoding="utf-8").read()
         self.assertNotRegex(text, r"(?m)^\s+build:")
-        self.assertIn("image: ghcr.io/ancientswede/huginn:", text)
+        self.assertIn("image: ghcr.io/ancientswede/raventrap:", text)
         self.assertIn("cp huginn.env.example .env", text)
 
     def test_checksums_cover_every_file(self):

@@ -46,7 +46,7 @@ if grep -qE '^ +build:|docker/\.env' "$OUT/docker-compose.yml"; then
   echo "docker-compose.yml still refers to the repository" >&2
   exit 1
 fi
-grep -qF "huginn:\${HUGINN_TAG:-$TAG}" "$OUT/docker-compose.yml" || { echo "docker-compose.yml does not default to $TAG" >&2; exit 1; }
+grep -qF "raventrap:\${HUGINN_TAG:-$TAG}" "$OUT/docker-compose.yml" || { echo "docker-compose.yml does not default to $TAG" >&2; exit 1; }
 sed -e "s|^# HUGINN_TAG=latest$|# HUGINN_TAG=$TAG|" "$ROOT/docker/.env.example" > "$OUT/huginn.env.example"
 chmod 644 "$OUT/huginn.env.example"
 

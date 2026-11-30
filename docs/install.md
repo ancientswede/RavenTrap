@@ -26,7 +26,7 @@ Run each script as root from a clone of this repository. Both scripts can be run
 **1. On the honeypot machine**
 
 ```bash
-apt-get install -y git && git clone https://github.com/ancientswede/Huginn.git && cd Huginn
+apt-get install -y git && git clone https://github.com/ancientswede/RavenTrap.git && cd RavenTrap
 ./install-honeypot.sh
 ```
 
@@ -41,7 +41,7 @@ From now on, log in with `ssh -p <your admin port> root@honeypot`.
 **2. On the RavenTrap machine** (or use the [Debian package](#install-with-the-debian-package) or [Docker](#run-raventrap-in-docker), neither needs a clone)
 
 ```bash
-apt-get install -y git && git clone https://github.com/ancientswede/Huginn.git && cd Huginn
+apt-get install -y git && git clone https://github.com/ancientswede/RavenTrap.git && cd RavenTrap
 ./install-huginn.sh --honeypot <honeypot IP>     # add --honeypot-port N if you did not use 22022
 ```
 
@@ -59,10 +59,10 @@ The script:
 
 ## Install with the Debian package
 
-Every [release](https://github.com/ancientswede/Huginn/releases) has a package for the RavenTrap side, on Debian 12/13 and derivatives. The honeypot is still set up with `install-honeypot.sh`, because each install has to get its own random identity.
+Every [release](https://github.com/ancientswede/RavenTrap/releases) has a package for the RavenTrap side, on Debian 12/13 and derivatives. The honeypot is still set up with `install-honeypot.sh`, because each install has to get its own random identity.
 
 ```bash
-wget https://github.com/ancientswede/Huginn/releases/latest/download/huginn_all.deb
+wget https://github.com/ancientswede/RavenTrap/releases/latest/download/huginn_all.deb
 apt install ./huginn_all.deb
 huginn-setup                  # asks for the honeypot address, then the same steps as install-huginn.sh
 ```
@@ -75,8 +75,8 @@ huginn-setup                  # asks for the honeypot address, then the same ste
 **Check a download** (optional, from 1.0): release files and the Docker image are signed by the GitHub workflow that built them, with no key of mine involved. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify huginn_all.deb -R ancientswede/Huginn
-gh attestation verify oci://ghcr.io/ancientswede/huginn:latest -R ancientswede/Huginn
+gh attestation verify huginn_all.deb -R ancientswede/RavenTrap
+gh attestation verify oci://ghcr.io/ancientswede/raventrap:latest -R ancientswede/RavenTrap
 ```
 
 It confirms the file was built from this repository by its release workflow, and not changed afterwards. `SHA256SUMS` lists the checksums too.
@@ -87,8 +87,8 @@ The RavenTrap side also runs as a container. **The honeypot does not:** it needs
 
 ```bash
 mkdir huginn && cd huginn
-wget https://github.com/ancientswede/Huginn/releases/latest/download/docker-compose.yml
-wget -O .env https://github.com/ancientswede/Huginn/releases/latest/download/huginn.env.example
+wget https://github.com/ancientswede/RavenTrap/releases/latest/download/docker-compose.yml
+wget -O .env https://github.com/ancientswede/RavenTrap/releases/latest/download/huginn.env.example
 nano .env                            # set HUGINN_HP_HOST (and HUGINN_HP_PORT if not 22022)
 docker compose up -d
 docker compose logs huginn           # shows the honeypot's key fingerprint and the line to run on the honeypot
@@ -101,7 +101,7 @@ docker compose logs huginn           # shows the honeypot's key fingerprint and 
 
 Everything RavenTrap keeps lives in the `huginn-data` volume: the database, session recordings, its SSH key and the honeypot's host key. The container runs as an unprivileged user with a read-only file system and no capabilities.
 
-- **Image:** `ghcr.io/ancientswede/huginn` for amd64 and arm64, built from each release. To build it yourself, clone the repository, use its `docker-compose.yml` and run `docker compose up -d --build`. Pin a version with `HUGINN_TAG=1.0.0` in `.env`. The files of a release candidate run that candidate's image, not `latest`.
+- **Image:** `ghcr.io/ancientswede/raventrap` for amd64 and arm64, built from each release. To build it yourself, clone the repository, use its `docker-compose.yml` and run `docker compose up -d --build`. Pin a version with `HUGINN_TAG=1.0.0` in `.env`. The files of a release candidate run that candidate's image, not `latest`.
 - **Update:** `docker compose pull && docker compose up -d`. The volume is kept.
 - **Extra bait values:** `docker compose cp bait.json huginn:/data/bait.json`, then `docker compose restart huginn`.
 - **Honeypot reinstalled** (new host key): `docker compose exec huginn rm /data/.ssh/known_hosts`, then `docker compose restart huginn` and compare the new fingerprint.

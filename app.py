@@ -6,8 +6,16 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.0.0-rc6"
+HUGINN_VERSION = "1.0.0"
 CHANGELOG = [
+    ('1.0.0', '2026-11-30',
+     'RavenTrap 1.0. Six release candidates, fuzzing and upgrade tests from 0.9 onwards, without serious faults.\n'
+     '- From now on the stability promise applies: feeds, exports, /healthz, /metrics and .env settings keep working '
+     'the same way through all 1.x releases\n'
+     '- New: short cards come first, two side by side, and long ones get the full width below, so a card with two files '
+     'no longer stands half empty next to a long list of scripts\n'
+     '- The repository is now github.com/ancientswede/RavenTrap and the image ghcr.io/ancientswede/raventrap. Old links '
+     'and git remotes are sent on by GitHub, and the image is still pushed as ghcr.io/ancientswede/huginn through 1.x'),
     ('1.0.0-rc6', '2026-11-26',
      'Safer updates, and the last fixes from the rc2 review that were left for later.\n'
      '- A failed update puts back the database copy from just before it, not only the old code. '
@@ -495,7 +503,7 @@ MAX_EXPORT = int(os.environ.get("HUGINN_MAX_EXPORT_MB", "256")) * 1024 * 1024
 MAX_TTY = 64 * 1024 * 1024
 # Update check: once a day, read the public list of version tags on GitHub (sends nothing about you). 0 = off.
 UPDATE_CHECK = os.environ.get("HUGINN_UPDATE_CHECK", "1") == "1"
-REPO = os.environ.get("HUGINN_REPO", "ancientswede/Huginn")
+REPO = os.environ.get("HUGINN_REPO", "ancientswede/RavenTrap")
 # The update check follows no redirects, so a renamed repository would go quiet: ask the new name first, then the old.
 UPDATE_REPOS = [REPO] if os.environ.get("HUGINN_REPO") else ["ancientswede/RavenTrap", "ancientswede/Huginn"]
 NTFY_URL = os.environ.get("HUGINN_NTFY_URL", "")          # e.g. http://ntfy.lan:2586/huginn — empty = no notifications
@@ -6139,16 +6147,17 @@ def ioc_cell(iocs):
 
 
 NEW_ROWS = 20
+NEW_SMALL = 6          # a New card with at most this many rows is short and shares its row with another
 
 
 def new_card(con, kind, title, since, limit, head, row, order="observed DESC", cls="card"):
     total = con.execute("SELECT COUNT(*) FROM seen WHERE kind=? AND observed>?", (kind, since)).fetchone()[0]
     if not total:
-        return ""
+        return None
     rows = con.execute("SELECT * FROM seen WHERE kind=? AND observed>? ORDER BY %s LIMIT ?" % order, (kind, since, limit)).fetchall()
     more = '<a class=more href="/new?all=1">Show all %s</a>' % num(total) if total > len(rows) else ""      # never hide what Mark all covers
-    return ('<div class="%s"><h3>%s <span class=muted>%s</span>%s</h3><table><thead><tr>%s</tr></thead><tbody>%s</tbody></table></div>'
-            % (cls, esc(title), num(total), more, head, "".join("<tr>%s</tr>" % row(r) for r in rows)))
+    return (len(rows), cls, lambda wide: '<div class="%s"><h3>%s <span class=muted>%s</span>%s</h3><table><thead><tr>%s</tr></thead><tbody>%s</tbody></table></div>'
+            % (cls + (" span2" if wide and "span2" not in cls else ""), esc(title), num(total), more, head, "".join("<tr>%s</tr>" % row(r) for r in rows)))
 
 
 def v_new(qs):
@@ -6176,11 +6185,17 @@ def v_new(qs):
     r_cmd = lambda r: "<td class='mono wrap'>%s</td><td class='num nw'>%s</td>%s<td>%s</td>" % (esc(r["ex"] or ""), num(r["n"]), when(r), who(r))
     r_pw = lambda r: "<td class=mono>%s</td><td class='mono trunc'>%s</td><td class='num nw'>%s</td>%s<td>%s</td>" % (esc(r["key"]), esc(r["ex"] or ""), num(r["n"]), when(r), who(r))
     r_hassh = lambda r: "<td>%s</td><td class='mono trunc'>%s</td>%s<td>%s</td>" % (camp("hassh", r["key"]), esc(r["ex"] or ""), when(r), who(r))
-    cards = (new_card(con, "file", "Files", since, limit, "<th>SHA-256</th><th>Type</th><th>Name</th><th>First</th><th>IP</th>", r_file)
-             + new_card(con, "script", "Scripts", since, limit, "<th>Script</th><th class=num>Runs</th><th>First</th><th>IP</th>", r_script)
-             + new_card(con, "cmd", "Commands", since, limit, "<th>Example</th><th class=num>Runs</th><th>First</th><th>IP</th>", r_cmd, "n DESC, observed DESC", "card span2")
-             + new_card(con, "pw", "Password patterns", since, limit, "<th>Pattern</th><th>Example</th><th class=num>Tries</th><th>First</th><th>IP</th>", r_pw)
-             + new_card(con, "hassh", "SSH clients", since, limit, "<th>HASSH</th><th>Client</th><th>First</th><th>IP</th>", r_hassh))
+    built = [c for c in (
+        new_card(con, "file", "Files", since, limit, "<th>SHA-256</th><th>Type</th><th>Name</th><th>First</th><th>IP</th>", r_file),
+        new_card(con, "script", "Scripts", since, limit, "<th>Script</th><th class=num>Runs</th><th>First</th><th>IP</th>", r_script),
+        new_card(con, "cmd", "Commands", since, limit, "<th>Example</th><th class=num>Runs</th><th>First</th><th>IP</th>", r_cmd, "n DESC, observed DESC", "card span2"),
+        new_card(con, "pw", "Password patterns", since, limit, "<th>Pattern</th><th>Example</th><th class=num>Tries</th><th>First</th><th>IP</th>", r_pw),
+        new_card(con, "hassh", "SSH clients", since, limit, "<th>HASSH</th><th>Client</th><th>First</th><th>IP</th>", r_hassh)) if c]
+    # Short cards first, two side by side; long ones get the full width below, so a 2-row card never sits next to a 20-row one.
+    # Commands is always wide (long command lines). Within each group the order above is kept.
+    small = [c for c in built if c[0] <= NEW_SMALL and "span2" not in c[1]]
+    big = [c for c in built if c not in small]
+    cards = "".join(r(len(small) % 2 == 1 and i == len(small) - 1) for i, (_, _, r) in enumerate(small)) + "".join(r(True) for _, _, r in big)
     what = "since %s" % fmt_tss(saved) if saved else "last 7 days, not reviewed yet"
     acts = ""
     if not DEMO:

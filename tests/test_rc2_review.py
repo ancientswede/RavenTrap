@@ -426,7 +426,7 @@ class Builds(unittest.TestCase):
         subprocess.run(["bash", os.path.join(str(R), "tools", "build-release.sh"), out], check=True, capture_output=True, timeout=300)
         compose = open(os.path.join(out, "docker-compose.yml")).read()
         want = app.HUGINN_VERSION if "-" in app.HUGINN_VERSION else "latest"
-        self.assertIn("huginn:${HUGINN_TAG:-%s}" % want, compose)
+        self.assertIn("raventrap:${HUGINN_TAG:-%s}" % want, compose)
 
 if __name__ == "__main__":
     unittest.main()

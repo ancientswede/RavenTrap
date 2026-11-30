@@ -1,7 +1,7 @@
 #!/bin/bash
 # update-honeypot.sh — update the honeypot side of Huginn from this repository folder (part of Huginn, AGPL-3.0-or-later).
 #
-#   cd Huginn && git pull && ./update-honeypot.sh                  hp-export, hp-fileinfo, hp-traps
+#   cd RavenTrap && git pull && ./update-honeypot.sh                 hp-export, hp-fileinfo, hp-traps
 #   ./update-honeypot.sh --cowrie --opencanary                     ...and upgrade Cowrie / OpenCanary too
 #   ./update-honeypot.sh --goodbye-on | --goodbye-off              only turn the logout note on or off (nothing else changes)
 #   ./update-honeypot.sh --suricata-on | --suricata-off            only turn the Suricata IDS on or off (about 500 MB of memory)

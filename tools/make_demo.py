@@ -12,7 +12,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--base", default="/huginn/", help="URL path the demo is served under (default /huginn/)")
 ap.add_argument("--seed", type=int, default=7)
-ap.add_argument("--github", default="https://github.com/ancientswede/Huginn")
+ap.add_argument("--github", default="https://github.com/ancientswede/RavenTrap")
 args = ap.parse_args()
 BASE = "/" + args.base.strip("/") + "/" if args.base.strip("/") else "/"
 

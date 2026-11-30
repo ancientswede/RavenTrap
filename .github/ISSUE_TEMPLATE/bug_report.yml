@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting! **Never paste your honeypot's public IP, your domain, feed tokens, bait values or passwords** — they would let anyone recognise or reach your setup. Replace them with `x.x.x.x`.
-        Security problems in Huginn itself: please do not open an issue, see [SECURITY.md](https://github.com/ancientswede/Huginn/blob/main/SECURITY.md).
+        Security problems in Huginn itself: please do not open an issue, see [SECURITY.md](https://github.com/ancientswede/RavenTrap/blob/main/SECURITY.md).
   - type: input
     id: version
     attributes:

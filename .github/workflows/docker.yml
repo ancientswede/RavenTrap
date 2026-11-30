@@ -1,7 +1,8 @@
 name: Docker image
 
 # Builds the Huginn image for amd64 and arm64 and publishes it to GitHub Container Registry
-# (ghcr.io/ancientswede/huginn) when a release is published. Only the Huginn side; the honeypot is not a container.
+# (ghcr.io/ancientswede/raventrap) when a release is published. Only the RavenTrap side; the honeypot is not a container.
+# Through 1.x the same image is also pushed under the old name ghcr.io/ancientswede/huginn, so existing installs keep updating.
 on:
   release:
     types: [published]
@@ -28,7 +29,9 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/huginn
+          images: |
+            ghcr.io/${{ github.repository_owner }}/raventrap
+            ghcr.io/${{ github.repository_owner }}/huginn
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -43,6 +46,12 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Sign (build provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/raventrap
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Sign the old name too
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/huginn

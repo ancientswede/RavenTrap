@@ -1,5 +1,5 @@
 # The "New" page: the register of first sightings, Mark reviewed / Undo, and the score breakdown.
-import time, unittest
+import re, time, unittest
 
 from tests.helpers import app
 
@@ -192,6 +192,26 @@ class Pages(unittest.TestCase):
             self.assertIn("Mark all 2 reviewed", app.v_new({}))
         finally:
             app.DEMO = demo
+
+    def test_short_cards_first_long_cards_wide(self):
+        # Two files next to many scripts: the short Files card goes on top, Scripts below at full width.
+        self.add("file", "a" * 64)
+        self.add("file", "b" * 64)
+        for i in range(app.NEW_SMALL + 3):
+            self.add("script", "%016x" % i)
+        self.add("pw", "Aa")
+        html = app.v_new({})
+        cards = re.findall(r'<div class="(card[^"]*)"><h3>([A-Za-z ]+) ', html)
+        self.assertEqual([t for _, t in cards], ["Files", "Password patterns", "Scripts"])
+        self.assertEqual(dict((t, c) for c, t in cards), {"Files": "card", "Password patterns": "card", "Scripts": "card span2"})
+
+    def test_lone_short_card_is_wide(self):
+        # An odd short card would leave an empty half next to it.
+        self.add("pw", "Aa")
+        for i in range(app.NEW_SMALL + 1):
+            self.add("cmd", "k%d" % i)
+        cards = re.findall(r'<div class="(card[^"]*)"><h3>([A-Za-z ]+) ', app.v_new({}))
+        self.assertEqual(cards, [("card span2", "Password patterns"), ("card span2", "Commands")])
 
     def test_empty(self):
         self.assertIn("Nothing new", app.v_new({}))

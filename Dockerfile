@@ -5,7 +5,7 @@ FROM python:3.13-slim
 
 LABEL org.opencontainers.image.title="RavenTrap" \
       org.opencontainers.image.description="Attacker intelligence for a homelab honeypot" \
-      org.opencontainers.image.source="https://github.com/ancientswede/Huginn" \
+      org.opencontainers.image.source="https://github.com/ancientswede/RavenTrap" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # Huginn itself needs only the Python standard library; ssh pulls the honeypot's read-only export.

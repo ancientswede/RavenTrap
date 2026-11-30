@@ -59,7 +59,7 @@
   "refresh": "1m",
   "timezone": "browser",
   "graphTooltip": 1,
-  "description": "Huginn honeypot metrics (https://github.com/ancientswede/Huginn). Counts only, never addresses or anything an attacker typed.",
+  "description": "Huginn honeypot metrics (https://github.com/ancientswede/RavenTrap). Counts only, never addresses or anything an attacker typed.",
   "templating": {
     "list": [
       {
@@ -98,7 +98,7 @@
     {
       "title": "Huginn on GitHub",
       "type": "link",
-      "url": "https://github.com/ancientswede/Huginn",
+      "url": "https://github.com/ancientswede/RavenTrap",
       "targetBlank": true,
       "icon": "external link"
     }

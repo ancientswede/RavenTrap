@@ -30,7 +30,7 @@ Getting the port forward right in your router only controls what comes **in**. I
 **Test it from the honeypot** with `tools/check-isolation.sh`, giving it a few machines from your LAN. It also checks the router itself, which is the most common gap:
 
 ```bash
-cd Huginn && ./tools/check-isolation.sh 192.168.1.10 192.168.1.20:445 192.168.1.30:8006
+cd RavenTrap && ./tools/check-isolation.sh 192.168.1.10 192.168.1.20:445 192.168.1.30:8006
 ```
 
 **UniFi (learned on our own honeypot).**

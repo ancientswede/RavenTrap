@@ -144,12 +144,12 @@ dash = {
     "title": TITLE, "uid": UID, "tags": ["huginn", "honeypot", "security", "homelab"], "editable": True,
     "schemaVersion": 39, "version": 1, "time": {"from": "now-24h", "to": "now"}, "refresh": "1m", "timezone": "browser",
     "graphTooltip": 1,
-    "description": "Huginn honeypot metrics (https://github.com/ancientswede/Huginn). Counts only, never addresses or anything an attacker typed.",
+    "description": "Huginn honeypot metrics (https://github.com/ancientswede/RavenTrap). Counts only, never addresses or anything an attacker typed.",
     "templating": {"list": [{"name": "datasource", "label": "Prometheus", "type": "datasource", "query": "prometheus",
                              "current": {"selected": False, "text": "${DS_PROMETHEUS}", "value": "${DS_PROMETHEUS}"}, "hide": 0, "refresh": 1, "options": []}]},
     "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": True, "hide": True,
                               "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"}]},
-    "links": [{"title": "Huginn on GitHub", "type": "link", "url": "https://github.com/ancientswede/Huginn", "targetBlank": True, "icon": "external link"}],
+    "links": [{"title": "Huginn on GitHub", "type": "link", "url": "https://github.com/ancientswede/RavenTrap", "targetBlank": True, "icon": "external link"}],
     "panels": panels,
 }
 json.dump(dash, open(OUT, "w"), indent=2)

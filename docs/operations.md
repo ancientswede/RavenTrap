@@ -7,7 +7,7 @@
 Get the new version, then run the update script on each machine. Your settings, keys, login and collected data are never replaced.
 
 ```bash
-cd Huginn && git pull
+cd RavenTrap && git pull      # a folder cloned before 1.0 is called Huginn; it works the same
 
 # On the RavenTrap machine
 ./update-huginn.sh              # backup -> install -> checks the new version answers -> rolls back by itself if not

@@ -5,7 +5,7 @@ RavenTrap sits next to a machine that is attacked on purpose, so security proble
 ## Reporting a problem
 
 Please **do not open a public issue**. Report it privately through
-[GitHub's private vulnerability reporting](https://github.com/ancientswede/Huginn/security/advisories/new).
+[GitHub's private vulnerability reporting](https://github.com/ancientswede/RavenTrap/security/advisories/new).
 Include the RavenTrap version, what an attacker could do and how to reproduce it.
 
 You will get an answer within a week. Fixes are released as a new version, and the changelog says
