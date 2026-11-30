@@ -1500,7 +1500,7 @@ FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|PROTO|DPT)=([^\s\]]{1,64})")
 FW_RULE_TAG = re.compile(r"\[([A-Za-z][^\]\s]{0,63})\]")         # "[WAN_IN-2000-A]"; "[ 123.45]" kernel times start otherwise
 FW_TAG_ALLOWED = re.compile(r"(?:^|[-_])(?:A|RET)(?:[-_]|$)")       # UniFi/EdgeOS: -A accept, -RET return; -D drop, -R reject
 FW_MIKROTIK = re.compile(r"proto ([A-Za-z0-9-]{1,12})(?: \([^)]{0,60}\))?, (\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?)(?::(\d{1,5}))?->")
-FW_CEF_KV = re.compile(r"(?:^|\s)(src|dpt|proto|act|deviceDirection)=((?:\\=|[^\s=])+)")
+FW_CEF_KV = re.compile(r"(?:^|\s)(src|dpt|proto|act|deviceDirection|UNIFIdirection)=((?:\\=|[^\s=])+)")
 FW_ALLOWED_WORD = re.compile(r"(?i)\b(?:accept(?:ed)?|allow(?:ed)?|pass(?:ed)?|permit(?:ted)?)\b")
 
 
@@ -1582,12 +1582,12 @@ def fw_cef(t):
     kv = {}
     for k, v in FW_CEF_KV.findall(parts[7]):
         kv.setdefault(k, v.replace("\\=", "="))
+    if kv.get("deviceDirection") == "1" or kv.get("UNIFIdirection", "").lower() == "outgoing":
+        return "allowed"                                      # outbound (CEF 1, UniFi "outgoing"): not someone knocking
     if "src" not in kv:
         return None
     act = kv.get("act", "") + " " + parts[5]
     if FW_ALLOWED_WORD.search(act) and not re.search(r"(?i)\b(?:block|drop|deny|reject)", act):
-        return "allowed"
-    if kv.get("deviceDirection") == "1":                      # CEF: 1 = outbound
         return "allowed"
     proto = fw_proto(kv.get("proto"))
     return kv["src"], proto, fw_port(proto, kv.get("dpt"))
@@ -1709,7 +1709,7 @@ class FwBuffer:
         if r[0] != "knock":
             self.stats[r[0]] += 1
             if r[0] == "unparsed":
-                self.sample = re.sub(r"[^\x20-\x7e]", "?", text[:300])
+                self.sample = re.sub(r"[^\x20-\x7e]", "?", text[:1000])
             return
         _k, ip, proto, port = r
         key = (ip, utc_day(now), proto, port)
@@ -8586,7 +8586,7 @@ def fw_card(flash):
         if sample and time.time() - float(sample[0]) < 86400:
             state += ('<details><summary>Last line not understood</summary><pre class="mono small wrap">%s</pre>'
                       '<p class="sp-help">If it is a blocked connection, open an issue with this line (remove your own addresses first).</p></details>'
-                      % esc(str(sample[1])[:300]))
+                      % esc(str(sample[1])[:1000]))
     howto = ('<details><summary>Set up the router</summary><p class="sp-help">Send the log by syslog (UDP) to <span class=mono>%s</span>, port '
              '<span class=mono>%d</span>, and turn on logging only for the rule that blocks traffic from the internet.</p><ul class="sp-help">'
              '<li><b>UniFi:</b> the remote syslog or SIEM server setting (the menu differs between versions), and logging on the rule that blocks the internet.</li>'

@@ -26,6 +26,11 @@ MIKROTIK_ICMP = "MikroTik drop-wan input: in:ether1 out:(unknown 0), proto ICMP 
 MIKROTIK_ACCEPT = "MikroTik accept-wg input: in:ether1 out:(unknown 0), proto UDP, 203.0.113.14:51820->198.51.100.1:51820, len 148"
 CEF = ("<134>Nov 30 10:00:06 UDM CEF:0|Ubiquiti|UniFi Network|9.0.114|400|Blocked by Firewall|4|proto=TCP src=203.0.113.15 spt=40123 "
        "dst=198.51.100.1 dpt=23 act=blocked")
+UNIFI_CEF_OUT = ("Nov 30 08:15:29 CloudKey CEF:0|Ubiquiti|UniFi Network|11.0.99|203|Blocked by Firewall|4|UNIFIcategory=Security "
+                 "UNIFIsite=Default UNIFIhost=CloudKey+ proto=TCP spt=56888 dpt=443 act=blocked app=HTTPS UNIFIrisk=low "
+                 "UNIFIpolicyName=Drop Invalid Traffic UNIFIpolicyType=Firewall UNIFIdirection=outgoing src=192.168.1.50 dst=203.0.113.1")
+UNIFI_CEF_IN = UNIFI_CEF_OUT.replace("UNIFIdirection=outgoing src=192.168.1.50 dst=203.0.113.1",
+                                     "UNIFIdirection=incoming src=203.0.113.16 dst=198.51.100.1").replace("dpt=443", "dpt=22")
 CEF_ALLOW = CEF.replace("Blocked by Firewall", "Allowed by Firewall").replace("act=blocked", "act=allowed")
 
 
@@ -35,11 +40,11 @@ class Parse(unittest.TestCase):
                            (ICMP_ERR, ("knock", "203.0.113.9", "ICMP", 0)), (PF4, ("knock", "203.0.113.10", "TCP", 22)),
                            (PF4_5424, ("knock", "203.0.113.11", "UDP", 1900)), (PF6, ("knock", "2001:db8::5", "TCP", 8443)),
                            (MIKROTIK, ("knock", "203.0.113.12", "TCP", 8291)), (MIKROTIK_ICMP, ("knock", "203.0.113.13", "ICMP", 0)),
-                           (CEF, ("knock", "203.0.113.15", "TCP", 23))):
+                           (CEF, ("knock", "203.0.113.15", "TCP", 23)), (UNIFI_CEF_IN, ("knock", "203.0.113.16", "TCP", 22))):
             self.assertEqual(app.fw_parse(line), want, line[:60])
 
     def test_allowed_traffic_is_skipped(self):
-        for line in (UNIFI_ACCEPT, UNIFI_RET, PF_PASS, PF_OUT, MIKROTIK_ACCEPT, CEF_ALLOW):
+        for line in (UNIFI_ACCEPT, UNIFI_RET, PF_PASS, PF_OUT, MIKROTIK_ACCEPT, CEF_ALLOW, UNIFI_CEF_OUT):
             self.assertEqual(app.fw_parse(line), ("allowed",), line[:60])
 
     def test_host_name_is_not_a_rule(self):
