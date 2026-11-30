@@ -7,6 +7,9 @@ from tests.helpers import app
 UNIFI_DROP = ("<4>Nov 30 10:00:01 UDM-Pro kernel: [WAN_LOCAL-D-2147483647] IN=eth8 OUT= MAC=78:45:58:aa:bb:cc:00:11:22:33:44:55:08:00 "
               "SRC=203.0.113.7 DST=198.51.100.1 LEN=44 TOS=0x00 PREC=0x00 TTL=242 ID=54321 PROTO=TCP SPT=40123 DPT=3389 WINDOW=1024 RES=0x00 SYN URGP=0")
 UNIFI_ACCEPT = UNIFI_DROP.replace("[WAN_LOCAL-D-2147483647]", "[LAN_IN-2000-A]")
+UNIFI_DNAT = UNIFI_DROP.replace("[WAN_LOCAL-D-2147483647]", '[PREROUTING-DNAT-26] DESCR="PortForward DNAT [HoneyPot Fake Po"')
+UNIFI_DNAT_BARE = UNIFI_DROP.replace("[WAN_LOCAL-D-2147483647]", "[PREROUTING-DNAT-10]")
+UNIFI_BLOCK_DESCR = UNIFI_DROP.replace("[WAN_LOCAL-D-2147483647]", '[WAN_LOCAL-D-2147483647] DESCR="[WAN_LOCAL]Block All Traffic"')
 UNIFI_RET = UNIFI_DROP.replace("[WAN_LOCAL-D-2147483647]", "[WAN_IN-RET-3001]")
 NFT = ("<4>Nov 30 10:00:02 openwrt kernel: [123456.789] drop wan in: IN=wan OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:08:00 "
        "SRC=203.0.113.8 DST=198.51.100.1 LEN=60 TTL=50 ID=1 DF PROTO=UDP SPT=5353 DPT=161 LEN=40")
@@ -41,7 +44,7 @@ CEF_ALLOW = CEF.replace("Blocked by Firewall", "Allowed by Firewall").replace("a
 
 class Parse(unittest.TestCase):
     def test_formats(self):
-        for line, want in ((UNIFI_DROP, ("knock", "203.0.113.7", "TCP", 3389)), (NFT, ("knock", "203.0.113.8", "UDP", 161)),
+        for line, want in ((UNIFI_DROP, ("knock", "203.0.113.7", "TCP", 3389)), (UNIFI_BLOCK_DESCR, ("knock", "203.0.113.7", "TCP", 3389)), (NFT, ("knock", "203.0.113.8", "UDP", 161)),
                            (ICMP_ERR, ("knock", "203.0.113.9", "ICMP", 0)), (PF4, ("knock", "203.0.113.10", "TCP", 22)),
                            (PF4_5424, ("knock", "203.0.113.11", "UDP", 1900)), (PF6, ("knock", "2001:db8::5", "TCP", 8443)),
                            (MIKROTIK, ("knock", "203.0.113.12", "TCP", 8291)), (MIKROTIK_ICMP, ("knock", "203.0.113.13", "ICMP", 0)),
@@ -50,7 +53,7 @@ class Parse(unittest.TestCase):
             self.assertEqual(app.fw_parse(line), want, line[:60])
 
     def test_allowed_traffic_is_skipped(self):
-        for line in (UNIFI_ACCEPT, UNIFI_RET, PF_PASS, PF_OUT, MIKROTIK_ACCEPT, CEF_ALLOW, UNIFI_CEF_OUT):
+        for line in (UNIFI_ACCEPT, UNIFI_RET, UNIFI_DNAT, UNIFI_DNAT_BARE, PF_PASS, PF_OUT, MIKROTIK_ACCEPT, CEF_ALLOW, UNIFI_CEF_OUT):
             self.assertEqual(app.fw_parse(line), ("allowed",), line[:60])
 
     def test_other_cef_events(self):

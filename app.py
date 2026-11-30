@@ -1498,7 +1498,8 @@ FW_PROTO_NUM = {"1": "ICMP", "6": "TCP", "17": "UDP", "58": "ICMPV6", "132": "SC
 FW_PROTO_RE = re.compile(r"[A-Za-z0-9-]{1,12}")
 FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|PROTO|DPT)=([^\s\]]{1,64})")
 FW_RULE_TAG = re.compile(r"\[([A-Za-z][^\]\s]{0,63})\]")         # "[WAN_IN-2000-A]"; "[ 123.45]" kernel times start otherwise
-FW_TAG_ALLOWED = re.compile(r"(?:^|[-_])(?:A|RET)(?:[-_]|$)")       # UniFi/EdgeOS: -A accept, -RET return; -D drop, -R reject
+FW_TAG_ALLOWED = re.compile(r"(?:^|[-_])(?:A|RET)(?:[-_]|$)|DNAT|PREROUTING")   # UniFi/EdgeOS: -A accept, -RET return, DNAT port forward; -D drop
+FW_FORWARDED = re.compile(r"(?i)port ?forward|\bDNAT\b")         # a port forward lets the connection in: not a knock on a closed port
 FW_MIKROTIK = re.compile(r"proto ([A-Za-z0-9-]{1,12})(?: \([^)]{0,60}\))?, (\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?)(?::(\d{1,5}))?->")
 FW_CEF_KV = re.compile(r"(?:^|\s)(src|sourceAddress|UNIFIsrcIp|UNIFIsrcClientIp|dpt|destinationPort|proto|act|deviceDirection|UNIFIdirection)=((?:\\=|[^\s=])+)")
 FW_CEF_SRC = ("src", "sourceAddress", "UNIFIsrcIp", "UNIFIsrcClientIp")      # UniFi 11 writes the source only in its own field
@@ -1525,8 +1526,8 @@ def fw_iptables(t):
     if i < 0 or "SRC=" not in t or "PROTO=" not in t:
         return None
     pre = t[max(0, i - 160):i]
-    if FW_ALLOWED_WORD.search(pre) or any(FW_TAG_ALLOWED.search(x) for x in FW_RULE_TAG.findall(pre)):
-        return "allowed"                                      # the log prefix names an accept rule ("[LAN_IN-2000-A]", "ALLOW")
+    if FW_ALLOWED_WORD.search(pre) or FW_FORWARDED.search(pre) or any(FW_TAG_ALLOWED.search(x) for x in FW_RULE_TAG.findall(pre)):
+        return "allowed"                                      # the prefix names an accept rule or a port forward ("[LAN_IN-2000-A]", "[PREROUTING-DNAT-26]")
     kv = {}
     for k, v in FW_KV.findall(t[i:]):
         kv.setdefault(k, v)                                   # the first one: an ICMP error quotes another packet after it
@@ -8587,7 +8588,7 @@ def fw_card(flash):
             state += ('<div class="sp-notice"><b>Lines arrive from <span class=mono>%s</span>, which is not an allowed sender.</b>'
                       '<p>Last %s. If that is your router, add it above.</p></div>' % (esc(str(rej[0])[:45]), esc(ago(float(rej[1])))))
         if stats:
-            parts = [("kept", "knocks kept"), ("allowed", "skipped as allowed or outgoing traffic"), ("other", "other events, skipped"), ("private", "from LAN addresses, skipped"),
+            parts = [("kept", "knocks kept"), ("allowed", "skipped as allowed, forwarded or outgoing traffic"), ("other", "other events, skipped"), ("private", "from LAN addresses, skipped"),
                      ("unparsed", "not understood"), ("rejected", "from other senders, not read"), ("dropped", "over the rate limit")]
             state += '<p class="sp-help">Today (UTC): %s.</p>' % esc(", ".join("%s %s" % (num(int(stats.get(k) or 0)), t) for k, t in parts if stats.get(k)))
         # Only lines from since this start: after an update that reads them, an old sample would only confuse.
