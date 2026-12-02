@@ -8,7 +8,7 @@
 
 HUGINN_VERSION = "1.1.0"
 CHANGELOG = [
-    ('1.1.0', '2026-11-30',
+    ('1.1.0', '2026-12-02',
      'Firewall log: see who knocks on ports you never opened.\n'
      '- Your router sends its log of blocked connections by syslog (UDP). Understood: iptables and nftables (UniFi, OpenWrt, '
      'any Linux router), pf filterlog (OPNsense, pfSense), MikroTik RouterOS and CEF\n'
@@ -20,6 +20,9 @@ CHANGELOG = [
      '- Settings, Firewall log: on/off, port, allowed senders, how long to keep, and (off by default) knockers on the blocklist. '
      'It shows what arrives, a sender that is not allowed, and the last line it did not understand\n'
      '- A collection problem when it is on and nothing came for 6 hours\n'
+     '- UniFi (tested with Network 11 and a UXG Pro): turn on Debug Logs, or the gateway does not send its blocks. '
+     'Port forwards (DNAT) are skipped, and CEF events are read from UNIFIsrcClientIp\n'
+     '- Daemon messages that only mention the firewall count as other events, not as lines it did not understand\n'
      '- Guide: docs/firewall-log.md'),
     ('1.0.0', '2026-11-30',
      'RavenTrap 1.0. Six release candidates, fuzzing and upgrade tests from 0.9 onwards, without serious faults.\n'
@@ -1601,7 +1604,11 @@ def fw_cef(t):
 FW_PARSERS = (fw_filterlog, fw_cef, fw_iptables, fw_mikrotik)
 # A line no parser takes is only "not understood" when it looks like a firewall line; the rest of a router's syslog
 # (daemons, DHCP, statistics: UniFi's Debug Logs send all of it) is "other", so the sample stays useful.
-FW_LOOKS = re.compile(r"(?i)\b(?:block(?:ed)?|drop(?:ped)?|deny|denied|reject(?:ed)?|firewall|filterlog)\b|\b(?:SRC|DPT|PROTO)=")
+# A line that looks like a firewall line but was not understood: firewall fields, or a block word together with an address.
+# A block word alone is not enough: UniFi's Debug Logs also send daemon messages such as "Migrating config ...firewall/mangle".
+FW_LOOKS = re.compile(r"(?i)\bfilterlog\b|\b(?:SRC|DPT|PROTO)=")
+FW_LOOKS_WORD = re.compile(r"(?i)\b(?:block(?:ed)?|drop(?:ped)?|deny|denied|reject(?:ed)?|firewall)\b")
+FW_LOOKS_ADDR = re.compile(r"(?i)\b\d{1,3}(?:\.\d{1,3}){3}\b|[0-9a-f]*::[0-9a-f:]*[0-9a-f]|\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b")
 
 
 def fw_parse(text):
@@ -1624,7 +1631,8 @@ def fw_parse(text):
         if not ip:
             return ("private",)                               # LAN, loopback, broken: not someone from outside
         return ("knock", ip, proto, port)
-    return ("unparsed",) if FW_LOOKS.search(t) else ("other",)
+    looks = FW_LOOKS.search(t) or (FW_LOOKS_WORD.search(t) and FW_LOOKS_ADDR.search(t))
+    return ("unparsed",) if looks else ("other",)
 
 
 def fw_settings(con=None):
