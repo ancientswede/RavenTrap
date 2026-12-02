@@ -128,8 +128,12 @@ class CountryLookup(Mem):
         class Stop(Exception):
             pass
         sleeps = iter([None, None, Stop()])
+        me, real_sleep = threading.current_thread(), time.sleep
 
-        def sleep(_):
+        def sleep(s):
+            # time.sleep is patched for the whole process: background threads from other tests must not use up the iterator.
+            if threading.current_thread() is not me:
+                return real_sleep(min(s, 0.05))
             x = next(sleeps)
             if x:
                 raise x
