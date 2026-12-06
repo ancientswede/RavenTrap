@@ -330,6 +330,7 @@ update_rules() {  # update_rules [URL] -> fetch into a staging folder, test, the
     warn "ET Open could not be downloaded (no internet on this machine?): only ${n:-0} built-in rules came, so nothing changed"
     if [ -s "$RULES" ]; then warn "the rules in use are from $(date -u -r "$RULES" +%Y-%m-%d)"; fi
     warn "without internet: download $(rules_url) elsewhere, copy it here and run ./update-honeypot.sh --suricata-rules emerging.rules.tar.gz"
+    warn "or let tools/push-suricata-rules.sh do that from a machine with internet, from cron (docs/integrations.md)"
     return 1
   fi
   # The installed Suricata must accept them, with Huginn's config, before they replace the working set. The test

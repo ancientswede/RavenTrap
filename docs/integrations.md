@@ -38,7 +38,15 @@ After that, **Settings › Honeypot** has a button to turn Suricata off and on a
   # on the honeypot
   ./update-honeypot.sh --suricata-rules ~/emerging.rules.tar.gz
   ```
-  The archive is checked first (size, number of files, no paths outside it, only plain files), then tested like the daily update. Settings shows a note when the rules are over two weeks old, and RavenTrap reports it as a collection problem (Account, `/healthz`, ntfy), because the daily update cannot fetch new ones without internet.
+  The archive is checked first (size, number of files, no paths outside it, only plain files), then tested like the daily update.
+
+  **Automatic, still without internet on the honeypot:** `tools/push-suricata-rules.sh` does the steps above from a machine that has internet and can SSH to the honeypot as admin. It asks the honeypot for its Suricata version, downloads the matching archive, checks ET's md5, copies it over, loads it and removes the copy. Everything goes *to* the honeypot, so it still reaches nothing, and RavenTrap's read-only key is not used. Run it once by hand, then from cron, for example once a week:
+  ```bash
+  tools/push-suricata-rules.sh honeypot -p 22022 --check     # only download and check, load nothing
+  # crontab -e on that machine (RavenTrap folder on the honeypot: -d, default ~/RavenTrap)
+  17 4 * * 1  /path/to/RavenTrap/tools/push-suricata-rules.sh honeypot -p 22022 --notify https://ntfy.example/topic >>/var/log/raventrap-rules.log 2>&1
+  ```
+  `--notify` posts a short message if it fails (for example to an ntfy topic); `-i` picks the SSH key, `-u` another user with `sudo` without a password. If the new rules fail their test, the old ones stay in use. Settings shows a note when the rules are over two weeks old, and RavenTrap reports it as a collection problem (Account, `/healthz`, ntfy), because the daily update cannot fetch new ones without internet.
 - **Off again:** `./update-honeypot.sh --suricata-off` stops it (the package and rules stay). `uninstall-honeypot.sh --purge` removes the package too. The alerts already in RavenTrap stay, like all other history.
 
 Suricata parses hostile traffic on the honeypot. That is the machine that is already assumed to be broken into one day, which is why it sits on an isolated network, and why Suricata drops root and runs sandboxed.

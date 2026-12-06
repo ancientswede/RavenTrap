@@ -106,6 +106,7 @@ app.py import FILE...        # import full cowrie.json* / opencanary.log* files,
 ./update-huginn.sh [--rollback]          # update / go back (RavenTrap machine)
 ./update-honeypot.sh [--cowrie] [--opencanary]   # update the honeypot side
 ./update-honeypot.sh --suricata-on | --suricata-off | --suricata-rules FILE   # optional Suricata IDS
+tools/push-suricata-rules.sh HOST -p PORT   # from a machine with internet: fresh rules for a honeypot without it (cron)
 ./uninstall-huginn.sh [--purge]                  # remove RavenTrap (keeps the data unless --purge)
 ./uninstall-honeypot.sh [--purge] [--restore-ssh]   # remove the honeypot side
 ```
