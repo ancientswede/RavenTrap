@@ -10,7 +10,7 @@ RavenTrap keeps only the address, the protocol, the port and the time, counted p
 
 1. Your router sends its log by **syslog over UDP** to the RavenTrap machine. Almost every router and firewall can do this.
 2. RavenTrap reads lines only from the **allowed senders** you list (your router's address). Syslog over UDP has no login, so without the list anyone on the network could send made-up lines.
-3. Lines about **blocked** connections from the internet are counted. Lines about accepted traffic, outgoing traffic or LAN addresses are skipped.
+3. Lines about **blocked** connections from the internet are counted. Lines about accepted traffic, port forwards, outgoing traffic, LAN addresses (or a UniFi zone other than External) and packets to broadcast or multicast addresses are skipped. When a line has both a rule code and a description, the rule code decides (UniFi `-D` is a block whatever `DESCR` says).
 
 Understood formats:
 
@@ -27,7 +27,7 @@ If your router writes something else, Settings shows the last line it did not un
 
 1. In RavenTrap: **Settings, Firewall log**. Tick **Receive the firewall log**, keep UDP port `5514` (or choose another from 1024 up), enter your router's address under **Allowed senders**, and save.
 2. On the router: send the firewall log by syslog (UDP) to the RavenTrap machine's address and that port, and turn on logging for the rule that blocks traffic from the internet (only that rule, or every accepted packet is sent too).
-3. Back in Settings, **Listening** and **last knock** show that it works, usually within a minute. If lines arrive from an address that is not on the list, Settings says which one.
+3. Back in Settings, **Listening** (shown once RavenTrap really listens on the port), **last line** and **last knock** show that it works, usually within a minute. If lines arrive from an address that is not on the list, Settings says which one.
 
 The ports you see are the ones the router blocked, so port forwards to the honeypot do not show up here: those connections reach the honeypot instead.
 
@@ -76,10 +76,10 @@ Starting values before Settings is saved the first time: `HUGINN_FWLOG_PORT` and
 
 ## Where it shows
 
-- **Campaigns, Firewall:** the most knocked ports and the addresses that knocked most in the last 7 days. Addresses that also reached the honeypot link to their attacker page.
+- **Campaigns, Firewall:** the most knocked ports and the addresses that knocked most in the last 7 days (whole UTC days: today and the 6 before, since the counts are kept per day). Addresses that also reached the honeypot link to their attacker page.
 - **Attacker page:** a Firewall card with the ports that address knocked on. Those attackers get the tag `firewall` (a label only, it does not change the score).
 - **JSON export** of an attacker: a `firewall` list.
-- **Health:** when it is on but nothing has come for 6 hours, or the port cannot be opened, Account and `/healthz` list it as a collection problem, and ntfy tells you if you have that on.
+- **Health:** when it is on but no line at all has come from an allowed sender for 6 hours, or the port cannot be opened, Account and `/healthz` list it as a collection problem, and ntfy tells you if you have that on.
 
 ## Limits
 

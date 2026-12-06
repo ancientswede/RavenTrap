@@ -6,8 +6,28 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.1.0"
+HUGINN_VERSION = "1.1.1"
 CHANGELOG = [
+    ('1.1.1', '2026-12-06',
+     'Firewall log fixes from a review of 1.1.0, and a warning when the honeypot\'s Suricata rules get old.\n'
+     '- Not counted as knocks any more: the router\'s own outgoing traffic (Linux IN= OUT=wan, RouterOS output chain), '
+     'RouterOS port forwards (NAT), packets to broadcast or multicast, UniFi CEF from a zone other than External, and CEF '
+     'events that are not a block (for example Connection Closed)\n'
+     '- A UniFi drop rule (-D) counts even when its description mentions DNAT or allow: the rule code decides\n'
+     '- CEF with an escaped | in the event name is understood; ICMPv6 has one name, whatever the router calls it\n'
+     '- A locked database keeps the counts for the next write instead of losing them\n'
+     '- Today\'s numbers in Settings no longer take lines from before UTC midnight\n'
+     '- A socket that keeps failing is opened again, and the error shows until it works\n'
+     '- Firewall log quiet: any line from the router counts, not only knocks. Settings shows the last line too\n'
+     '- A wall clock set back no longer stops the writes\n'
+     '- Settings says Listening only once it really listens, Invalid port for a port under 1024 from .env, and no longer '
+     'names a sender as not allowed after you added it\n'
+     '- The last 7 days are whole UTC days, for Campaigns and the knocker blocklist alike; history goes by the last knock\n'
+     '- Most knocked ports are sorted by knocks; ICMP is a knock but not a port; Campaigns and the attacker page read '
+     'their numbers in one go, so the heading and the table agree\n'
+     '- More than 500 known attackers in one write all get the firewall tag\n'
+     '- Suricata: rules over two weeks old are a collection problem (a honeypot without internet cannot fetch new ones), '
+     'and the nightly update says why it changed nothing (needs ./update-honeypot.sh on the honeypot)'),
     ('1.1.0', '2026-12-02',
      'Firewall log: see who knocks on ports you never opened.\n'
      '- Your router sends its log of blocked connections by syslog (UDP). Understood: iptables and nftables (UniFi, OpenWrt, '
@@ -401,6 +421,7 @@ CHANGELOG = [
 ]
 
 import base64
+import contextlib
 import fcntl
 import functools
 import getpass
@@ -1497,14 +1518,18 @@ FW_QUIET = 6 * 3600                 # on, and nothing for this long: a collectio
 FW_MAX_SENDERS = 20
 FW_STARTED = time.time()            # a quiet log only counts from when this process started listening
 FW_STATS = ("kept", "allowed", "other", "unparsed", "private", "rejected", "dropped")
-FW_PROTO_NUM = {"1": "ICMP", "6": "TCP", "17": "UDP", "58": "ICMPV6", "132": "SCTP", "47": "GRE"}
+FW_PROTO_NUM = {"1": "ICMP", "6": "TCP", "17": "UDP", "58": "ICMPV6", "132": "SCTP", "47": "GRE",
+                "IPV6-ICMP": "ICMPV6", "ICMP6": "ICMPV6", "IPV6ICMP": "ICMPV6"}   # 1.1.1: one name for ICMPv6, whatever the router calls it
 FW_PROTO_RE = re.compile(r"[A-Za-z0-9-]{1,12}")
-FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|PROTO|DPT)=([^\s\]]{1,64})")
+FW_KV = re.compile(r"(?<![A-Za-z0-9_])(SRC|DST|PROTO|DPT|IN|OUT)=([^\s\]]{0,64})")
 FW_RULE_TAG = re.compile(r"\[([A-Za-z][^\]\s]{0,63})\]")         # "[WAN_IN-2000-A]"; "[ 123.45]" kernel times start otherwise
 FW_TAG_ALLOWED = re.compile(r"(?:^|[-_])(?:A|RET)(?:[-_]|$)|DNAT|PREROUTING")   # UniFi/EdgeOS: -A accept, -RET return, DNAT port forward; -D drop
+FW_TAG_BLOCK = re.compile(r"(?:^|[-_])(?:D|R|REJ|DROP|REJECT)(?:[-_]|$)")      # 1.1.1: a drop/reject rule code wins over the words in DESCR
+FW_BLOCK_WORD = re.compile(r"(?i)\b(?:block(?:ed|s)?|drop(?:ped|s)?|deny|denied|reject(?:ed|s)?)\b")
 FW_FORWARDED = re.compile(r"(?i)port ?forward|\bDNAT\b")         # a port forward lets the connection in: not a knock on a closed port
 FW_MIKROTIK = re.compile(r"proto ([A-Za-z0-9-]{1,12})(?: \([^)]{0,60}\))?, (\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?)(?::(\d{1,5}))?->")
-FW_CEF_KV = re.compile(r"(?:^|\s)(src|sourceAddress|UNIFIsrcIp|UNIFIsrcClientIp|dpt|destinationPort|proto|act|deviceDirection|UNIFIdirection)=((?:\\=|[^\s=])+)")
+FW_MIKROTIK_DST = re.compile(r"(\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?)(?::(\d{1,5}))?(?:[,\s]|$)")
+FW_CEF_KV = re.compile(r"(?:^|\s)(src|sourceAddress|UNIFIsrcIp|UNIFIsrcClientIp|dst|destinationAddress|dpt|destinationPort|proto|act|deviceDirection|UNIFIdirection|UNIFIsrcZone)=((?:\\=|[^\s=])+)")
 FW_CEF_SRC = ("src", "sourceAddress", "UNIFIsrcIp", "UNIFIsrcClientIp")      # UniFi 11 writes the source only in its own field
 FW_ALLOWED_WORD = re.compile(r"(?i)\b(?:accept(?:ed)?|allow(?:ed)?|pass(?:ed)?|permit(?:ted)?)\b")
 
@@ -1529,13 +1554,18 @@ def fw_iptables(t):
     if i < 0 or "SRC=" not in t or "PROTO=" not in t:
         return None
     pre = t[max(0, i - 160):i]
-    if FW_ALLOWED_WORD.search(pre) or FW_FORWARDED.search(pre) or any(FW_TAG_ALLOWED.search(x) for x in FW_RULE_TAG.findall(pre)):
-        return "allowed"                                      # the prefix names an accept rule or a port forward ("[LAN_IN-2000-A]", "[PREROUTING-DNAT-26]")
+    tags = FW_RULE_TAG.findall(pre)
+    # 1.1.1: the rule code decides first. "[WAN_LOCAL-D-…] DESCR="Block traffic that is not DNAT"" is a drop, whatever DESCR says.
+    if not any(FW_TAG_BLOCK.search(x) for x in tags):
+        if FW_ALLOWED_WORD.search(pre) or FW_FORWARDED.search(pre) or any(FW_TAG_ALLOWED.search(x) for x in tags):
+            return "allowed"                                  # the prefix names an accept rule or a port forward ("[LAN_IN-2000-A]", "[PREROUTING-DNAT-26]")
     kv = {}
     for k, v in FW_KV.findall(t[i:]):
         kv.setdefault(k, v)                                   # the first one: an ICMP error quotes another packet after it
+    if not kv.get("IN") and kv.get("OUT"):
+        return "allowed"                                      # 1.1.1: "IN= OUT=wan" is the router's own outgoing traffic
     proto = fw_proto(kv.get("PROTO"))
-    return kv.get("SRC"), proto, fw_port(proto, kv.get("DPT"))
+    return kv.get("SRC"), proto, fw_port(proto, kv.get("DPT")), kv.get("DST")
 
 
 def fw_filterlog(t):
@@ -1554,13 +1584,13 @@ def fw_filterlog(t):
     if f[7] != "in":
         return "allowed"                                      # outgoing: not someone knocking
     if f[8] == "4" and len(f) >= 20:
-        proto, src, dport = f[16], f[18], f[21] if len(f) > 21 else ""
+        proto, src, dst, dport = f[16], f[18], f[19], f[21] if len(f) > 21 else ""
     elif f[8] == "6" and len(f) >= 17:
-        proto, src, dport = f[12], f[15], f[18] if len(f) > 18 else ""
+        proto, src, dst, dport = f[12], f[15], f[16], f[18] if len(f) > 18 else ""
     else:
         return None
     proto = fw_proto(proto)
-    return src, proto, fw_port(proto, dport)
+    return src, proto, fw_port(proto, dport), dst
 
 
 def fw_mikrotik(t):
@@ -1568,12 +1598,36 @@ def fw_mikrotik(t):
     m = FW_MIKROTIK.search(t)
     if not m:
         return None
-    if FW_ALLOWED_WORD.search(t[:m.start()]):
+    pre = t[:m.start()]
+    if FW_ALLOWED_WORD.search(pre):
         return "allowed"
-    proto = fw_proto(m.group(1))
+    if re.search(r"(?:^|\s)output:|\bin:\(unknown 0\)", pre):
+        return "allowed"                                      # 1.1.1: the output chain, the router's own outgoing traffic
     rest = t[m.end():m.end() + 64]
-    dm = re.match(r"(?:\[[0-9a-fA-F:.]{2,45}\]|[0-9a-fA-F:.]{2,45}?):(\d{1,5})(?:[,\s]|$)", rest)
-    return m.group(2).strip("[]"), proto, fw_port(proto, dm.group(1) if dm else "")
+    if re.search(r",\s*NAT\b", t[m.end():]) and not FW_BLOCK_WORD.search(pre):
+        return "allowed"                                      # 1.1.1: a translated (dst-nat) connection is a port forward, not a knock
+    proto = fw_proto(m.group(1))
+    dm = FW_MIKROTIK_DST.match(rest)
+    return m.group(2).strip("[]"), proto, fw_port(proto, dm.group(2) if dm and dm.group(2) else ""), dm.group(1).strip("[]") if dm else None
+
+
+def fw_cef_split(s, n):
+    # CEF header fields are split on "|", but "\|" inside a field is an escaped pipe (1.1.1).
+    parts, cur, i = [], [], 0
+    while i < len(s) and len(parts) < n:
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            cur.append(s[i + 1])
+            i += 2
+            continue
+        if c == "|":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur) + s[i:])
+    return parts
 
 
 def fw_cef(t):
@@ -1581,7 +1635,7 @@ def fw_cef(t):
     i = t.find("CEF:")
     if i < 0:
         return None
-    parts = t[i:].split("|", 7)
+    parts = fw_cef_split(t[i:], 7)
     if len(parts) < 8:
         return None
     kv = {}
@@ -1591,14 +1645,27 @@ def fw_cef(t):
         return "allowed"                                      # outbound (CEF 1, UniFi "outgoing"): not someone knocking
     if "proto" not in kv and "dpt" not in kv and "destinationPort" not in kv:
         return "other"                                        # not about a connection: a login, a setting changed, a client
+    zone = kv.get("UNIFIsrcZone", "")
+    if zone and zone.lower() != "external":
+        return "private"                                      # 1.1.1: UniFi names the zone it came from; only External is the internet
     src = next((kv[k] for k in FW_CEF_SRC if k in kv), None)
     if not src:
         return None
     act = kv.get("act", "") + " " + parts[5]
-    if FW_ALLOWED_WORD.search(act) and not re.search(r"(?i)\b(?:block|drop|deny|reject)", act):
-        return "allowed"
+    # 1.1.1: only an explicit block counts. "Connection Closed" (act=close) and the like are other events.
+    if not FW_BLOCK_WORD.search(act):
+        return "allowed" if FW_ALLOWED_WORD.search(act) else "other"
     proto = fw_proto(kv.get("proto"))
-    return src, proto, fw_port(proto, kv.get("dpt") or kv.get("destinationPort"))
+    return src, proto, fw_port(proto, kv.get("dpt") or kv.get("destinationPort")), kv.get("dst") or kv.get("destinationAddress")
+
+
+def fw_group_dst(dst):
+    # 1.1.1: packets to broadcast or multicast are not someone knocking on this router.
+    try:
+        a = ipaddress.ip_address(str(dst or "").strip().split("%", 1)[0])
+    except ValueError:
+        return False
+    return a.is_multicast or (a.version == 4 and str(a) == "255.255.255.255")
 
 
 FW_PARSERS = (fw_filterlog, fw_cef, fw_iptables, fw_mikrotik)
@@ -1622,14 +1689,16 @@ def fw_parse(text):
             r = None
         if r is None:
             continue
-        if r in ("allowed", "other"):
+        if r in ("allowed", "other", "private"):
             return (r,)
-        src, proto, port = r
+        src, proto, port, dst = r
         if not proto or port is None:
             return ("unparsed",)
         ip = norm_ip(src)
         if not ip:
             return ("private",)                               # LAN, loopback, broken: not someone from outside
+        if fw_group_dst(dst):
+            return ("other",)
         return ("knock", ip, proto, port)
     looks = FW_LOOKS.search(t) or (FW_LOOKS_WORD.search(t) and FW_LOOKS_ADDR.search(t))
     return ("unparsed",) if looks else ("other",)
@@ -1711,19 +1780,34 @@ def fw_open(host, port):
 
 
 class FwBuffer:
-    # Counts in memory between writes. Keys are (ip, UTC day, protocol, port) -> [n, first, last].
-    def __init__(self):
-        self.rows, self.stats, self.sample, self.reject = {}, dict.fromkeys(FW_STATS, 0), None, None
-        self.newest = 0.0
+    # Counts in memory between writes. Keys are (ip, UTC day, protocol, port) -> [n, first, last]. The totals for Settings
+    # are kept per UTC day too (1.1.1), so a write just after midnight does not put yesterday's lines in today's numbers.
+    def __init__(self, pending=()):
+        self.rows, self.days, self.sample, self.reject = {}, {}, None, None
+        self.newest = self.seen = 0.0
+        self.pending, self.left = list(pending), []           # known attackers still waiting for the firewall tag (1.1.1)
+
+    @property
+    def stats(self):
+        out = dict.fromkeys(FW_STATS, 0)
+        for d in self.days.values():
+            for k, v in d.items():
+                out[k] += v
+        return out
+
+    def count(self, k, now):
+        d = self.days.setdefault(utc_day(now), dict.fromkeys(FW_STATS, 0))
+        d[k] += 1
 
     def add(self, text, sender, nets, now):
         if not fw_sender_ok(sender, nets):
-            self.stats["rejected"] += 1
+            self.count("rejected", now)
             self.reject = (sender.split("%", 1)[0], now)
             return
+        self.seen = now                                       # 1.1.1: any line from the router means it is still sending
         r = fw_parse(text)
         if r[0] != "knock":
-            self.stats[r[0]] += 1
+            self.count(r[0], now)
             if r[0] == "unparsed":
                 self.sample = re.sub(r"[^\x20-\x7e]", "?", text[:1000])
             return
@@ -1736,13 +1820,16 @@ class FwBuffer:
         elif len(self.rows) < FW_MAX_KEYS:
             self.rows[key] = [1, now, now]
         else:
-            self.stats["dropped"] += 1
+            self.count("dropped", now)
             return
-        self.stats["kept"] += 1
+        self.count("kept", now)
         self.newest = now
 
     def empty(self):
-        return not self.rows and not any(self.stats.values()) and not self.reject
+        return not self.rows and not self.days and not self.reject and not self.pending
+
+
+FW_TAG_BATCH = 500                     # known attackers tagged per write; the rest wait for the next one
 
 
 def fw_store(con, buf, now=None):
@@ -1757,19 +1844,25 @@ def fw_store(con, buf, now=None):
                         [(k[0], k[1], k[2], k[3], v[0], v[1], v[2]) for k, v in buf.rows.items()])
         try:
             st = json.loads(get_meta(con, "fw_stats", "{}") or "{}")
-            st = st if isinstance(st, dict) and st.get("day") == day else {"day": day}
+            st = st if isinstance(st, dict) and isinstance(st.get("day"), str) else {"day": day}
         except ValueError:
             st = {"day": day}
-        for k, v in buf.stats.items():
-            st[k] = int(st.get(k, 0) or 0) + v
+        for d in sorted(buf.days):
+            if d > st["day"]:
+                st = {"day": d}                               # a new UTC day: yesterday's totals are done
+            if d == st["day"]:
+                for k, v in buf.days[d].items():
+                    st[k] = int(st.get(k, 0) or 0) + v
         con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_stats',?)", (json.dumps(st),))
         if buf.newest:
             con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_last',?)", (str(buf.newest),))
+        if buf.seen:
+            con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_seen',?)", (str(buf.seen),))
         if buf.sample is not None:
             con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_sample',?)", (json.dumps([now, buf.sample]),))
         if buf.reject:
             con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fw_reject',?)", (json.dumps(list(buf.reject)),))
-        ips = {k[0] for k in buf.rows}
+        ips = {k[0] for k in buf.rows} | set(buf.pending)
         # Only addresses RavenTrap knows from the honeypot get the tag now; one that only knocked is listed under Campaigns.
         if ips:
             have = set()
@@ -1778,7 +1871,8 @@ def fw_store(con, buf, now=None):
                 part = ipl[i:i + 500]
                 have |= {r[0] for r in con.execute("SELECT ip FROM ips WHERE ip IN (%s) AND ','||COALESCE(tags,'')||',' NOT LIKE '%%,firewall,%%'"
                                                    % ",".join("?" * len(part)), part)}
-            known = sorted(have)[:500]
+            have = sorted(have)
+            known, buf.left = have[:FW_TAG_BATCH], have[FW_TAG_BATCH:]
         for ip in known:
             try:
                 recompute_ip(con, ip)
@@ -1787,27 +1881,31 @@ def fw_store(con, buf, now=None):
     return len(known)
 
 
+FW_STOP = threading.Event()            # only tests set it: the listener thread ends instead of running for the life of the server
+
+
 def fw_loop():
     # Runs for the life of the server; an unexpected error is logged and the listener starts over instead of stopping.
-    while True:
+    while not FW_STOP.is_set():
         try:
             fw_listen()
         except Exception as e:
             log("error", "fw_loop", repr(e))
-            time.sleep(10)
+            FW_STOP.wait(10)
 
 
 def fw_listen():
     # Settings are read again every few seconds, so turning it on or off, or another port, needs no restart.
+    # Intervals use the monotonic clock (1.1.1): a wall clock set back must not stop the writes.
     con = connect()
-    sock, bound, conf, conf_at, nets = None, None, None, 0.0, []
-    buf, flushed = FwBuffer(), time.time()
+    sock, bound, conf, conf_at, nets = None, None, None, None, []
+    buf, flushed = FwBuffer(), time.monotonic()
     sec, in_sec = 0, 0
     try:
-        while True:
-            now = time.time()
-            if now - conf_at >= FW_FLUSH:
-                conf_at = now
+        while not FW_STOP.is_set():
+            mono = time.monotonic()
+            if conf_at is None or mono - conf_at >= FW_FLUSH:
+                conf_at = mono
                 try:
                     conf = fw_settings(con)
                 except Exception as e:
@@ -1818,14 +1916,16 @@ def fw_listen():
                     if sock:
                         sock.close()
                         sock = None
+                        fw_set_bound(con, None)
                     bound = want
                     if want:
                         try:
                             sock = fw_open(*want)
                             set_meta(con, "fw_error", "")
+                            fw_set_bound(con, want[1])
                             log("info", "fw_listen", host=want[0], port=want[1])
                         except OSError as e:
-                            set_meta(con, "fw_error", "%s: %s" % (fmt_ts(now), str(e)[:160]))
+                            set_meta(con, "fw_error", "%s: %s" % (fmt_ts(time.time()), str(e)[:160]))
                             log("warning", "fw_listen_failed", repr(e), port=want[1])
                             bound = None                          # try again at the next settings check
             if not sock:
@@ -1836,31 +1936,93 @@ def fw_listen():
                 except socket.timeout:
                     data = None
                 except OSError as e:
+                    # 1.1.1: a socket that keeps failing is closed and opened again at the next settings check,
+                    # and the error shows in Settings and as a collection problem until that works.
                     log("warning", "fw_recv", repr(e))
                     data = None
-                    time.sleep(1.0)
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock, bound = None, None
+                    try:
+                        fw_set_bound(con, None)
+                        set_meta(con, "fw_error", "%s: %s" % (fmt_ts(time.time()), str(e)[:160]))
+                    except sqlite3.Error:
+                        pass
+                    conf_at = time.monotonic() - FW_FLUSH + 1.0   # reopen in about a second
                 if data is not None:
                     now = time.time()
-                    if int(now) != sec:
-                        sec, in_sec = int(now), 0
+                    tick = int(time.monotonic())
+                    if tick != sec:
+                        sec, in_sec = tick, 0
                     in_sec += 1
                     if in_sec > FW_MAX_RATE:
-                        buf.stats["dropped"] += 1
+                        buf.count("dropped", now)
                     else:
                         buf.add(data.decode("utf-8", "replace"), addr[0], nets, now)
-            if time.time() - flushed >= FW_FLUSH:
+            if time.monotonic() - flushed >= FW_FLUSH:
                 if not buf.empty():
                     try:
                         fw_store(con, buf)
+                        buf = FwBuffer(buf.left)
                     except sqlite3.Error as e:
+                        # 1.1.1: a locked database keeps the counts for the next write instead of losing them.
                         log("error", "fw_store", repr(e))
                         if con.in_transaction:
                             con.rollback()
-                buf, flushed = FwBuffer(), time.time()
+                flushed = time.monotonic()
     finally:
         if sock:
             sock.close()
+        try:
+            fw_set_bound(con, None)
+        except sqlite3.Error:
+            pass
         con.close()
+
+
+def fw_set_bound(con, port):
+    # What the listener really listens on, for the badge in Settings: "port started-at", only valid for this process.
+    set_meta(con, "fw_bound", "%d %f" % (port, FW_STARTED) if port else "")
+
+
+def fw_bound_port(con):
+    try:
+        port, started = (get_meta(con, "fw_bound", "") or "").split()
+        return int(port) if abs(float(started) - FW_STARTED) < 0.01 else 0
+    except ValueError:
+        return 0
+
+
+def fw_reject_now(con, conf):
+    # The last sender that was not allowed, unless it has been added to the list since (1.1.1).
+    rej = fw_meta_json(con, "fw_reject")
+    if rej and fw_sender_ok(str(rej[0]), fw_sender_nets(conf["senders"])):
+        return None
+    return rej
+
+
+def fw_snapshot(con):
+    # One read transaction for the several queries of one view, so a write in between cannot make them disagree (1.1.1).
+    @contextlib.contextmanager
+    def ctx():
+        if con.in_transaction:
+            yield
+            return
+        con.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if con.in_transaction:
+                con.rollback()
+    return ctx()
+
+
+def fw_day_since(since):
+    # Whole UTC days only: the rows count per day, so a limit in the middle of a day cannot be split (1.1.1). The first,
+    # partial day is left out, so "the last 7 days" is today and the 6 days before it.
+    return utc_day(since + 86400)
 
 
 def fw_problem(con, now=None):
@@ -1873,11 +2035,11 @@ def fw_problem(con, now=None):
     err = get_meta(con, "fw_error", "") or ""
     if err:
         return "Firewall log cannot listen on UDP port %d (%s)" % (conf["port"], err.split(": ", 1)[-1][:120])
-    last = float(get_meta(con, "fw_last", "0") or 0)
+    last = max(float(get_meta(con, "fw_last", "0") or 0), float(get_meta(con, "fw_seen", "0") or 0))
     start = max(conf["since"], FW_STARTED)
     if now - max(last, start) <= FW_QUIET:
         return ""
-    rej = fw_meta_json(con, "fw_reject")
+    rej = fw_reject_now(con, conf)
     hint = ""
     if rej and now - float(rej[1]) <= FW_QUIET:
         hint = "; lines arrive from %s, which is not on the allowed list" % rej[0]
@@ -1897,10 +2059,10 @@ def fw_retention(con):
     keep = fw_settings(con)["keep"]
     if RETENTION_DAYS > 0:
         keep = min(keep, RETENTION_DAYS)
-    cutoff = utc_day(time.time() - keep * 86400)
+    cutoff = time.time() - keep * 86400              # 1.1.1: a row goes when its last knock is older than the limit
     with con:
-        gone = [r[0] for r in con.execute("SELECT DISTINCT f.ip FROM fw f JOIN ips i USING(ip) WHERE f.day < ?", (cutoff,))]
-        con.execute("DELETE FROM fw WHERE day < ?", (cutoff,))
+        gone = [r[0] for r in con.execute("SELECT DISTINCT f.ip FROM fw f JOIN ips i USING(ip) WHERE f.last < ?", (cutoff,))]
+        con.execute("DELETE FROM fw WHERE last < ?", (cutoff,))
         for ip in gone:
             recompute_ip(con, ip)
 
@@ -1916,8 +2078,8 @@ def fw_blocklist(con, since):
     except (TypeError, ValueError):
         mn = 20
     return [r[0] for r in con.execute(
-        "SELECT ip FROM fw WHERE last>=? AND ip NOT IN (SELECT ip FROM ips) AND ip NOT IN (SELECT ip FROM flags WHERE flag='allow') "
-        "GROUP BY ip HAVING SUM(n)>=? ORDER BY SUM(n) DESC LIMIT ?", (since, mn, BL_MAX))]
+        "SELECT ip FROM fw WHERE day>=? AND ip NOT IN (SELECT ip FROM ips) AND ip NOT IN (SELECT ip FROM flags WHERE flag='allow') "
+        "GROUP BY ip HAVING SUM(n)>=? ORDER BY SUM(n) DESC LIMIT ?", (fw_day_since(since), mn, BL_MAX))]
 
 
 def fw_raw(con):
@@ -1953,17 +2115,21 @@ def fw_port_label(proto, port):
 
 def fw_ip_card(con, ip):
     # Attacker page: the closed ports this address knocked on, from the router's log.
-    rows = con.execute("SELECT proto, port, SUM(n) n, MIN(first) f, MAX(last) l FROM fw WHERE ip=? GROUP BY proto, port "
-                       "ORDER BY n DESC, l DESC LIMIT 40", (ip,)).fetchall()
-    if not rows:
-        return ""
-    tot = con.execute("SELECT COALESCE(SUM(n),0), COUNT(DISTINCT proto||port), MIN(first), MAX(last) FROM fw WHERE ip=?", (ip,)).fetchone()
+    with fw_snapshot(con):
+        rows = con.execute("SELECT proto, port, SUM(n) n, MIN(first) f, MAX(last) l FROM fw WHERE ip=? GROUP BY proto, port "
+                           "ORDER BY n DESC, l DESC LIMIT 40", (ip,)).fetchall()
+        if not rows:
+            return ""
+        # ICMP and other protocols without ports count as knocks, not as ports (1.1.1).
+        tot = con.execute("SELECT COALESCE(SUM(n),0), COUNT(DISTINCT CASE WHEN port>0 THEN proto||'/'||port END), MIN(first), MAX(last) "
+                          "FROM fw WHERE ip=?", (ip,)).fetchone()
     trs = "".join("<tr><td class=mono>%s</td><td>%s</td><td class=num>%s</td><td class=nowrap>%s</td></tr>"
                   % (esc(fw_port_label(r["proto"], r["port"])), esc(fw_service(r["proto"], r["port"])), num(r["n"]), esc(ago(r["l"]))) for r in rows)
-    return ('<div class="card"><h3>Firewall <span class=muted>%s knock%s on %s port%s</span></h3>'
+    on_ports = " on %s port%s" % (num(tot[1]), "" if tot[1] == 1 else "s") if tot[1] else ""
+    return ('<div class="card"><h3>Firewall <span class=muted>%s knock%s%s</span></h3>'
             '<p class="muted small">Blocked by your router, first %s, last %s.</p><div class="scroll"><table><thead><tr><th>Port</th><th>Service</th>'
             '<th class=num>Knocks</th><th>Last</th></tr></thead><tbody>%s</tbody></table></div></div>'
-            % (num(tot[0]), "" if tot[0] == 1 else "s", num(tot[1]), "" if tot[1] == 1 else "s", esc(fmt_tss(tot[2])), esc(ago(tot[3])), trs))
+            % (num(tot[0]), "" if tot[0] == 1 else "s", on_ports, esc(fmt_tss(tot[2])), esc(ago(tot[3])), trs))
 
 
 def fw_export(con, ip):
@@ -1974,33 +2140,37 @@ def fw_export(con, ip):
 
 def fw_tab(con, tbl, none_yet):
     # Campaigns > Firewall: who knocked on the router in the last 7 days, which ports, and who also reached the honeypot.
-    since = time.time() - 7 * 86400
+    # Whole UTC days (today and the 6 before), read in one snapshot (1.1.1).
+    day = fw_day_since(time.time() - 7 * 86400)
     conf = fw_settings(con)
-    tot = con.execute("SELECT COUNT(DISTINCT ip), COALESCE(SUM(n),0), COUNT(DISTINCT proto||'/'||port) FROM fw WHERE last>=?", (since,)).fetchone()
-    if not tot[1]:
-        return 0, none_yet("Nothing from the firewall log in the last 7 days" if conf["on"] else
-                           "The firewall log is off. Turn it on under Settings, Firewall log, and point your router's syslog at RavenTrap")
-    both = con.execute("SELECT COUNT(DISTINCT f.ip) FROM fw f JOIN ips i USING(ip) WHERE f.last>=?", (since,)).fetchone()[0]
-    ports = con.execute("SELECT proto, port, COUNT(DISTINCT ip) nip, SUM(n) n, MAX(last) l FROM fw WHERE last>=? GROUP BY proto, port "
-                        "ORDER BY nip DESC, n DESC LIMIT 25", (since,)).fetchall()
-    top = con.execute("SELECT f.ip, SUM(f.n) n, COUNT(DISTINCT f.proto||'/'||f.port) np, MAX(f.last) l, e.cc, i.ip known FROM fw f "
-                      "LEFT JOIN enrich e ON e.ip=f.ip LEFT JOIN ips i ON i.ip=f.ip WHERE f.last>=? GROUP BY f.ip ORDER BY n DESC LIMIT 50", (since,)).fetchall()
-    tops = {}
-    if top:
-        ips = [r["ip"] for r in top]
-        for r in con.execute("SELECT ip, proto, port, SUM(n) n FROM fw WHERE last>=? AND ip IN (%s) GROUP BY ip, proto, port ORDER BY n DESC"
-                             % ",".join("?" * len(ips)), [since] + ips):
-            tops.setdefault(r["ip"], [])
-            if len(tops[r["ip"]]) < 4:
-                tops[r["ip"]].append(fw_port_label(r["proto"], r["port"]))
+    with fw_snapshot(con):
+        tot = con.execute("SELECT COUNT(DISTINCT ip), COALESCE(SUM(n),0), COUNT(DISTINCT CASE WHEN port>0 THEN proto||'/'||port END) "
+                          "FROM fw WHERE day>=?", (day,)).fetchone()
+        if not tot[1]:
+            return 0, none_yet("Nothing from the firewall log in the last 7 days" if conf["on"] else
+                               "The firewall log is off. Turn it on under Settings, Firewall log, and point your router's syslog at RavenTrap")
+        both = con.execute("SELECT COUNT(DISTINCT f.ip) FROM fw f JOIN ips i USING(ip) WHERE f.day>=?", (day,)).fetchone()[0]
+        ports = con.execute("SELECT proto, port, COUNT(DISTINCT ip) nip, SUM(n) n, MAX(last) l FROM fw WHERE day>=? GROUP BY proto, port "
+                            "ORDER BY n DESC, nip DESC LIMIT 25", (day,)).fetchall()
+        top = con.execute("SELECT f.ip, SUM(f.n) n, COUNT(DISTINCT f.proto||'/'||f.port) np, MAX(f.last) l, e.cc, i.ip known FROM fw f "
+                          "LEFT JOIN enrich e ON e.ip=f.ip LEFT JOIN ips i ON i.ip=f.ip WHERE f.day>=? GROUP BY f.ip ORDER BY n DESC LIMIT 50", (day,)).fetchall()
+        tops = {}
+        if top:
+            ips = [r["ip"] for r in top]
+            for r in con.execute("SELECT ip, proto, port, SUM(n) n FROM fw WHERE day>=? AND ip IN (%s) GROUP BY ip, proto, port ORDER BY n DESC"
+                                 % ",".join("?" * len(ips)), [day] + ips):
+                tops.setdefault(r["ip"], [])
+                if len(tops[r["ip"]]) < 4:
+                    tops[r["ip"]].append(fw_port_label(r["proto"], r["port"]))
     prow = "".join("<tr><td class=mono>%s</td><td>%s</td><td class=num>%s</td><td class=num>%s</td><td class=nowrap>%s</td></tr>"
                    % (esc(fw_port_label(r["proto"], r["port"])), esc(fw_service(r["proto"], r["port"])), num(r["nip"]), num(r["n"]), esc(ago(r["l"]))) for r in ports)
     trow = "".join("<tr><td>%s</td><td>%s</td><td class=mono>%s</td><td class=num>%s</td><td class=nowrap>%s</td></tr>"
                    % (ip_link(r["ip"]) if r["known"] else '<span class=mono>%s</span>' % esc(r["ip"]), cc_html(r["cc"]),
                       esc(" ".join(tops.get(r["ip"], [])) + (" …" if r["np"] > 4 else "")), num(r["n"]), esc(ago(r["l"]))) for r in top)
-    head = ('<p class="muted small">%s address%s knocked %s time%s on %s closed port%s in the last 7 days. '
+    on_ports = " on %s closed port%s" % (num(tot[2]), "" if tot[2] == 1 else "s") if tot[2] else ""
+    head = ('<p class="muted small">%s address%s knocked %s time%s%s in the last 7 days (UTC). '
             '%s of them also reached the honeypot (linked, tagged <span class=mono>firewall</span>).</p>'
-            % (num(tot[0]), "" if tot[0] == 1 else "es", num(tot[1]), "" if tot[1] == 1 else "s", num(tot[2]), "" if tot[2] == 1 else "s", num(both)))
+            % (num(tot[0]), "" if tot[0] == 1 else "es", num(tot[1]), "" if tot[1] == 1 else "s", on_ports, num(both)))
     return tot[0], (head + '<h3 class="sp-gap">Most knocked ports</h3>'
                     + tbl('<th>Port</th><th>Service</th><th class=num>IPs</th><th class=num>Knocks</th><th>Last</th>', prow)
                     + '<h3 class="sp-gap">Most knocks</h3>'
@@ -4309,7 +4479,7 @@ def health_label(key):
         port = key.split(":", 1)[1]
         name = PERSONA.get(int(port)) if port.isdigit() else None
         return "Cowrie port %s%s" % (port, " (%s)" % name if name else "")
-    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log"}.get(key, key)
+    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log", "ids_rules": "Suricata rules"}.get(key, key)
 
 
 def health_limits(con):
@@ -4356,6 +4526,9 @@ def health_check(con, now=None):
     fwp = fw_problem(con, now)
     if fwp:
         issues["fw"] = fwp
+    idp = ids_rules_problem(con, now)
+    if idp:
+        issues["ids_rules"] = idp
     for k in protection_missing(con):                  # one key each: a second loss later alerts again
         issues["prot:" + k] = "Missing on the honeypot: " + protection_label(k)
     try:
@@ -8553,16 +8726,21 @@ def fw_card(flash):
         stats = stats if isinstance(stats, dict) and stats.get("day") == utc_day(time.time()) else {}
     except ValueError:
         stats = {}
-    rej, sample = fw_meta_json(con, "fw_reject"), fw_meta_json(con, "fw_sample")
+    rej, sample = fw_reject_now(con, conf), fw_meta_json(con, "fw_sample")
     host = urllib.parse.urlsplit(getattr(_local, "base", "") or "").hostname or "this machine's address"
+    listening = conf["on"] and not err and fw_bound_port(con) == conf["port"]
     if not conf["saved_on"]:
         badge = sp_status("Off")
     elif not conf["senders"]:
         badge = sp_status("No allowed sender", "warn")
+    elif not conf["on"]:
+        badge = sp_status("Invalid port", "warn")              # 1.1.1: for example HUGINN_FWLOG_PORT=514
     elif err:
         badge = sp_status("Cannot listen", "warn")
-    else:
+    elif listening:
         badge = sp_status("Listening", "on")
+    else:
+        badge = sp_status("Starting")
     try:
         bl_min = int(raw.get("bl_min") or 20)
     except (TypeError, ValueError):
@@ -8589,9 +8767,15 @@ def fw_card(flash):
     if conf["saved_on"]:
         if err:
             state += '<div class="sp-notice"><b>Cannot listen on UDP port %d.</b><p>%s Choose another port above.</p></div>' % (conf["port"], esc(err))
-        elif conf["on"]:
-            state += ('<p class="sp-usage">Listening on UDP port <span class=mono>%d</span> · last knock %s</p>'
-                      % (conf["port"], esc(ago(last)) if last else "none yet"))
+        elif not conf["on"]:
+            state += ('<div class="sp-notice"><b>Not listening: port %d is not allowed.</b><p>Choose a port from 1024 to 65535 above.</p></div>'
+                      % conf["port"])
+        elif listening:
+            seen = float(get_meta(con, "fw_seen", "0") or 0)
+            state += ('<p class="sp-usage">Listening on UDP port <span class=mono>%d</span> · last line %s · last knock %s</p>'
+                      % (conf["port"], esc(ago(seen)) if seen else "none yet", esc(ago(last)) if last else "none yet"))
+        else:
+            state += '<p class="sp-usage">Starting to listen on UDP port <span class=mono>%d</span> (within a few seconds).</p>' % conf["port"]
         if rej and time.time() - float(rej[1]) < 86400:
             state += ('<div class="sp-notice"><b>Lines arrive from <span class=mono>%s</span>, which is not an allowed sender.</b>'
                       '<p>Last %s. If that is your router, add it above.</p></div>' % (esc(str(rej[0])[:45]), esc(ago(float(rej[1])))))
@@ -8689,6 +8873,28 @@ def honeypot_card():
             '%s<div class="sp-act">%s<span class="sp-help">%s</span></div></div>' % (badge, goodbye_stats(con), button, esc(help_)))
 
 
+IDS_RULES_OLD = 14 * 86400            # Suricata on and its rules older than this: a collection problem (1.1.1)
+
+
+def ids_rules_age(con, now=None):
+    # Seconds since the rules in use on the honeypot were updated, or None (Suricata off, or no rules yet).
+    try:
+        st = json.loads(get_meta(con, "hp_ids", "{}") or "{}")
+    except ValueError:
+        return None
+    rules = st.get("rules") if isinstance(st, dict) and st.get("on") else None
+    return (now or time.time()) - rules if isinstance(rules, (int, float)) and rules > 0 else None
+
+
+def ids_rules_problem(con, now=None):
+    # The daily update fails without telling anyone on a honeypot without internet (on purpose): the rules just get old.
+    age = ids_rules_age(con, now)
+    if age is None or age <= IDS_RULES_OLD:
+        return ""
+    return ("Suricata rules on the honeypot are %d days old: it cannot fetch new ones (no internet there?). "
+            "Load new ones with ./update-honeypot.sh --suricata-rules" % (age // 86400))
+
+
 def ids_card():
     # Suricata on the honeypot. Set up once there (update-honeypot.sh --suricata-on installs the package and the rules);
     # after that it can be turned on and off here ("ids on|off" to the locked hp-export key).
@@ -8720,7 +8926,7 @@ def ids_card():
         if isinstance(st.get("dropped"), int) and st["dropped"] > 0:
             info += ('<p class="sp-help">The honeypot holds %s more alerts than one sync takes (%s): the oldest of them were not counted. '
                      'Usually one flood; it clears when eve.json rotates.</p>' % (num(st["dropped"]), num(20000)))
-        if isinstance(rules, (int, float)) and time.time() - rules > 14 * 86400:
+        if isinstance(rules, (int, float)) and time.time() - rules > IDS_RULES_OLD:
             info += '<p class="sp-help">The rules are over two weeks old. Without internet on the honeypot: ./update-honeypot.sh --suricata-rules FILE.</p>'
         button = form(False, "Turn off Suricata")
     return ('<div class="sp-panel" id="suricata"><div class="sp-ph"><h3>Suricata IDS</h3>%s</div>'

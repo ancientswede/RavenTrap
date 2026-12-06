@@ -324,7 +324,14 @@ update_rules() {  # update_rules [URL] -> fetch into a staging folder, test, the
     sed 's/^/      /' "$WORK/update.log" | tail -5; return 1
   fi
   n=$(grep -c '^alert' "$STAGE/suricata.rules" 2>/dev/null || true)
-  [ "${n:-0}" -ge "$MIN_RULES" ] || { warn "the new rule set has ${n:-0} rules: not used"; return 1; }
+  if [ "${n:-0}" -lt "$MIN_RULES" ]; then
+    # 1.1.1: say why. Fewer than MIN_RULES is almost always only Suricata's own built-in rules, because ET Open could not
+    # be downloaded (a honeypot without internet, on purpose). The rules in use stay, and how old they are is told.
+    warn "ET Open could not be downloaded (no internet on this machine?): only ${n:-0} built-in rules came, so nothing changed"
+    if [ -s "$RULES" ]; then warn "the rules in use are from $(date -u -r "$RULES" +%Y-%m-%d)"; fi
+    warn "without internet: download $(rules_url) elsewhere, copy it here and run ./update-honeypot.sh --suricata-rules emerging.rules.tar.gz"
+    return 1
+  fi
   # The installed Suricata must accept them, with Huginn's config, before they replace the working set. The test
   # drops to the Suricata user like the real thing, so it gets a folder of that user's own and its own log.
   ensure_user

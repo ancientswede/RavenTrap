@@ -38,7 +38,7 @@ After that, **Settings › Honeypot** has a button to turn Suricata off and on a
   # on the honeypot
   ./update-honeypot.sh --suricata-rules ~/emerging.rules.tar.gz
   ```
-  The archive is checked first (size, number of files, no paths outside it, only plain files), then tested like the daily update. Settings shows a note when the rules are over two weeks old.
+  The archive is checked first (size, number of files, no paths outside it, only plain files), then tested like the daily update. Settings shows a note when the rules are over two weeks old, and RavenTrap reports it as a collection problem (Account, `/healthz`, ntfy), because the daily update cannot fetch new ones without internet.
 - **Off again:** `./update-honeypot.sh --suricata-off` stops it (the package and rules stay). `uninstall-honeypot.sh --purge` removes the package too. The alerts already in RavenTrap stay, like all other history.
 
 Suricata parses hostile traffic on the honeypot. That is the machine that is already assumed to be broken into one day, which is why it sits on an isolated network, and why Suricata drops root and runs sandboxed.

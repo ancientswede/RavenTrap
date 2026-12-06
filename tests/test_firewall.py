@@ -98,7 +98,7 @@ def fresh(con):
     with con:
         for t in ("fw", "ips", "events", "sessions", "flags"):
             con.execute("DELETE FROM %s" % t)
-        con.execute("DELETE FROM meta WHERE k IN ('fw','fw_stats','fw_last','fw_sample','fw_reject','fw_error')")
+        con.execute("DELETE FROM meta WHERE k IN ('fw','fw_stats','fw_last','fw_sample','fw_reject','fw_error','fw_seen','fw_bound')")
 
 
 class Store(unittest.TestCase):
@@ -252,7 +252,8 @@ class Listener(unittest.TestCase):
         try:
             app.fw_save({"on": "1", "port": str(port), "senders": "127.0.0.1"})
             import threading
-            threading.Thread(target=app.fw_loop, daemon=True).start()
+            worker = threading.Thread(target=app.fw_loop, daemon=True)
+            worker.start()
             c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             deadline = time.time() + 20
             while time.time() < deadline and not con.execute("SELECT 1 FROM fw").fetchone():
@@ -263,7 +264,11 @@ class Listener(unittest.TestCase):
             c.close()
         finally:
             os.environ.pop("HUGINN_FWLOG_BIND", None)
-            time.sleep(app.FW_FLUSH + 1.5)          # the thread sees "off" and writes its last counts, then the rows go
+            # 1.1.1: stop the thread and wait for it, so it cannot touch the shared test database after this test.
+            app.FW_STOP.set()
+            worker.join(15)
+            app.FW_STOP.clear()
+            self.assertFalse(worker.is_alive())
             fresh(con)
             con.close()
 
