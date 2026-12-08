@@ -12,12 +12,12 @@ CHANGELOG = [
      'Abuse report: evidence about one attacker, ready to send to its provider.\n'
      '- Abuse report on every attacker page: what the address did in its last active week, in UTC, with the source ports and a '
      'selection of log lines. Copy it, download it or open it as an e-mail. Nothing is sent by itself\n'
-     '- Passwords, bait values and the recipients of relayed mail are hidden, and links are made unclickable\n'
+     '- Login passwords, bait values and mail addresses are hidden, and links are made unclickable\n'
      '- Only completed TCP connections count, so the source address is not forged\n'
      '- The attacker\'s source port is stored from now on, and is in the JSON and CSV exports (source_port)\n'
      '- Settings, Lookups, Abuse reports: your own public address in the report, if you want (off by default)\n'
      '- Daily limits on what the honeypot may add: 5,000 new addresses and 1,000,000 events (HUGINN_NEW_IPS_DAY, '
-     'HUGINN_EVENTS_DAY). What is over waits for the next day, and you get an alert\n'
+     'HUGINN_EVENTS_DAY). What is over waits for the next day, as long as the honeypot still has it, and you get an alert\n'
      '- An alert when the blocklist suddenly grows far more than usual, or is full\n'
      '- An alert when the data disk is nearly full; Account shows what takes the most space in the database\n'
      '- Failed logins to RavenTrap over IPv6 are counted per /64 network, not per address\n'
@@ -3490,9 +3490,11 @@ def ab_get(con, ip):
 # Attackers choose much of what it quotes, so every quoted value goes through rep_text().
 REPORT_DAYS = 7
 REPORT_PICK = (("exec_sim", 4), ("file", 4), ("exploit", 4), ("cmd", 10), ("tcpip", 3), ("login_ok", 3), ("login_fail", 6), ("canary", 10), ("tarpit", 2))
-# Only completed TCP connections are evidence: the source of a UDP packet or a port scan can be forged.
-REPORT_TCP = ("NOT (kind='canary' AND (a IN ('snmp','ntp','tftp','sip','portscan','161','123','69','5060','None') "
+# Only completed TCP connections are evidence: the source of a UDP packet or a port scan can be forged. Of OpenCanary's lines
+# only the services known to be TCP count; hp-traps is TCP only.
+REPORT_TCP = ("NOT (kind='canary' AND src!='traps' AND (a NOT IN ('ssh','telnet','ftp','http','https','mysql','redis','vnc','1433','3389','9418') "
               "OR b LIKE '{%\"PROTO\"%'))")
+REPORT_KINDS = "('connect','canary','tarpit','login_ok','login_fail','cmd','file','exec_sim','tcpip','exploit')"
 REPORT_MAILTO = 1900                  # longer mailto links are cut or refused by some mail programs
 
 
@@ -3504,19 +3506,64 @@ def report_own(con):
     return get_meta(con, "report_ip", "") or ""
 
 
+_rep_re = {}
+
+
+def rep_hide(values):
+    # Finds these values in any letter case, plain or percent-encoded, and the start of one that was cut off at the end.
+    key = tuple(sorted({v for v in values if v}, key=len, reverse=True))
+    if key not in _rep_re:
+        ch = lambda c: "(?:%s|%s)" % (re.escape(c), "".join("%%%02x" % b for b in c.encode("utf-8", "replace")))
+        _rep_re.clear() if len(_rep_re) > 8 else None
+        _rep_re[key] = re.compile("|".join("".join(map(ch, v)) for v in key), re.I) if key else None
+    return _rep_re[key], key
+
+
 def rep_text(v, n=160):
-    # One quoted value: own addresses and bait hidden, one line, mailboxes shortened, links not clickable.
-    v = trunc(v, 4000) or ""
-    for x in sorted(BAIT, key=len, reverse=True):
-        v = v.replace(x, "[hidden]").replace(urllib.parse.quote(x, safe=""), "[hidden]")
-    v = re.sub(r"[A-Za-z0-9._%+-]{1,64}@(?=[A-Za-z0-9-]{1,63}\.)", "***@", v)
-    v = re.sub(r"(?i)\b(h)tt(ps?://)", r"\1xx\2", v)
+    # One quoted value: own addresses and bait hidden, one line, no mailboxes, links not clickable.
+    v = ("" if v is None else str(v))[:1000]
+    for values, word in ((MASK, "[self]"), (BAIT, "[hidden]")):
+        rx, key = rep_hide(values)
+        if not rx:
+            continue
+        v = rx.sub(word, v)
+        tail = v.rstrip("…").lower()
+        cut = max([k for x in key for k in range(6, len(x)) if tail.endswith(x[:k].lower())] + [0])
+        if cut:
+            v = v[:len(tail) - cut] + word
+    v = re.sub(r"[^\s@<>\"'(),;:=/]+(?:@|%40)[^\s@<>\"'(),;:/]+", "[mail]", v)
+    v = re.sub(r"(?i)\bhttp(s?):", r"hxxp\1:", v)
+    v = re.sub(r"(?i)\b(?!hxxps?:)([a-z][a-z0-9+.-]{1,15})://", r"\1[:]//", v)
+    v = re.sub(r"(?i)\b(mailto|tel|javascript|data):", r"\1[:]", v)
     return clean(v.replace("\t", " "), n)
+
+
+def rep_canary(a, b):
+    b = b or ""
+    if VNC_UNKNOWN in b:
+        return "login attempt, password=[unknown]"
+    if " / " in b and not (a in ("http", "https") and WEB_REQUEST_RE.match(b)):
+        # "user / password", and both may hold " / " themselves: what stands before the first one is never the password.
+        return "login attempt, user=%s password=[hidden]" % rep_text(b.split(" / ", 1)[0], 60)
+    if b.startswith("relay: "):
+        return "tried to relay mail: " + rep_text(b[7:])
+    if b.startswith("{"):
+        try:
+            d = json.loads(b)
+        except ValueError:                             # cut off when it was stored
+            return "request"
+        # Only the command name: the arguments can hold a password (redis AUTH) or anything else.
+        cmd = d.get("CMD") if isinstance(d, dict) else None
+        return "command: " + rep_text(cmd, 40) if isinstance(cmd, str) and re.fullmatch(r"[A-Za-z]{2,20}", cmd) else "request"
+    # A web request without its body, and without the honeypot's own notes.
+    b = re.sub(r"  \[(?:reply [a-z_]{1,20}|robots|slow)\]", "", b.split("  body: ", 1)[0])
+    b = re.sub(r"(?i)([?&][^=&\s]*(?:pass|pwd|psw|token|secret|key|auth)[^=&\s]*=)[^&\s]+", r"\1[hidden]", b)
+    return rep_text(b.replace("\u2044", "/")) or "connection"         # not_a_login() changed that sign when it was stored
 
 
 def rep_line(x):
     k, a, b = x["kind"], x["a"], x["b"]
-    svc = (x["proto"] or "ssh/telnet") if x["src"] == "cowrie" else rep_text(a, 20)
+    svc = (x["proto"] if x["proto"] in ("ssh", "telnet") else "ssh/telnet") if x["src"] == "cowrie" else rep_text(a, 20)
     if k == "login_ok":
         what = "login accepted by the decoy, user=%s password=[hidden]" % rep_text(a, 60)
     elif k == "login_fail":
@@ -3524,87 +3571,104 @@ def rep_line(x):
     elif k == "cmd":
         what = "command: " + rep_text(a)
     elif k == "exec_sim":
-        what = "tried to run an uploaded program: %s%s" % (rep_text(a, 100), (" sha256=" + b) if b else "")
+        what = "tried to run an uploaded program: %s%s" % (rep_text(a, 100), (" sha256=" + b) if HEX64.fullmatch(b or "") else "")
     elif k == "file":
-        what = "file placed on the server: %s%s" % (rep_text(a, 120), (" sha256=" + b) if b else "")
+        what = "file placed on the server: %s%s" % (rep_text(a, 120), (" sha256=" + b) if HEX64.fullmatch(b or "") else "")
     elif k == "tcpip":
         what = "tried to use the server as a proxy to " + rep_text(a, 100)
     elif k == "exploit":
         what = "exploit attempt %s" % rep_text(a, 60)
     elif k == "tarpit":
-        svc, what = "ssh", "connection held by the tarpit"
+        svc, what = "ssh", "connection closed, held for %s s by the tarpit" % (sane_duration(a) or "?").split(".")[0]
     elif k == "connect":
         what = "connection"
-    elif canary_is_login(a, b):
-        what = "login attempt, user=%s password=[hidden]" % rep_text(b.rsplit(" / ", 1)[0], 60)
-    elif VNC_UNKNOWN in (b or ""):
-        what = "login attempt, password=[unknown]"
-    elif (b or "").startswith("relay: "):
-        what = "tried to relay mail: " + rep_text(b[7:])
     else:
-        what = rep_text(re.sub(r"  \[(?:reply [a-z_]{1,20}|robots|slow)\]", "", b or "")) or "connection"
+        what = rep_canary(a, b)
     return svc, what
 
 
-def abuse_report(con, ip, lines=30):
-    # The report text, or None when there is nothing in it that proves a connection.
-    tcp = "ip=? AND kind IN ('connect','canary','tarpit','login_ok','login_fail','cmd','file','exec_sim','tcpip','exploit') AND " + REPORT_TCP
+def event_port(x):
+    # The source port of a stored event. endlessh lines have always had it, in their own field.
+    v = {"tarpit": x["b"], "tarpit_open": x["a"]}.get(x["kind"])
+    return x["sport"] or (int(v) if re.fullmatch(r"[0-9]{1,5}", str(v or "")) and 0 < int(v) < 65536 else None)
+
+
+def report_parts(con, ip):
+    # (text before the log lines, the log lines with the most telling first, text after), or None without any evidence.
+    tcp = "ip=? AND kind IN " + REPORT_KINDS + " AND " + REPORT_TCP
     last = con.execute("SELECT MAX(ts) FROM events WHERE " + tcp, (ip,)).fetchone()[0]
     if not last:
         return None
     since = last - REPORT_DAYS * 86400
     n = dict(con.execute("SELECT kind, COUNT(*) FROM events WHERE " + tcp + " AND ts>=? GROUP BY kind", (ip, since)).fetchall())
     first = con.execute("SELECT MIN(ts) FROM events WHERE " + tcp + " AND ts>=?", (ip, since)).fetchone()[0]
-    more = con.execute("SELECT COALESCE(SUM(dropped),0) FROM capped WHERE ip=? AND day>=?", (ip, utc_day(since))).fetchone()[0]
-    pick = []
+    more = con.execute("SELECT 1 FROM capped WHERE ip=? AND day>=? AND dropped>0 LIMIT 1", (ip, utc_day(since))).fetchone()
+    pick, sess = [], {}
     for kind, most in REPORT_PICK + ((() if any(k != "connect" for k in n) else (("connect", 10),))):
-        if n.get(kind):
-            got = con.execute("SELECT e.ts, e.src, e.kind, e.a, e.b, s.proto, COALESCE(e.sport, (SELECT c.sport FROM events c WHERE c.session=e.session "
-                                "AND c.kind='connect' LIMIT 1)) sport FROM (SELECT * FROM events WHERE " + tcp + " AND kind=? AND ts>=? "
-                                "ORDER BY ts DESC LIMIT ?) e LEFT JOIN sessions s ON s.session=e.session ORDER BY e.ts DESC", (ip, kind, since, most * 20)).fetchall()
-            same, keep = {}, []
-            for x in got:                          # a script repeats itself: at most three lines that start alike
-                key = " ".join(rep_line(x))[:36]
-                same[key] = same.get(key, 0) + 1
-                if same[key] <= 3 and len(keep) < most:
-                    keep.append(x)
-            pick += keep
+        if not n.get(kind):
+            continue
+        same, kept = {}, 0
+        for x in con.execute("SELECT e.ts, e.src, e.kind, e.a, e.b, e.session, e.sport, s.proto FROM (SELECT * FROM events WHERE " + tcp +
+                             " AND kind=? AND ts>=? ORDER BY ts DESC LIMIT ?) e LEFT JOIN sessions s ON s.session=e.session ORDER BY e.ts DESC",
+                             (ip, kind, since, most * 20)).fetchall():
+            svc, what = rep_line(x)                # a script repeats itself: at most three lines that start alike
+            key = (svc + " " + what)[:36]
+            same[key] = same.get(key, 0) + 1
+            if same[key] > 3 or kept >= most:
+                continue
+            kept += 1
+            port = event_port(x)
+            if not port and x["session"]:          # a Cowrie session has its port on the connect line
+                if x["session"] not in sess:
+                    sess[x["session"]] = con.execute("SELECT ts, sport FROM events WHERE session=? AND +ip=? AND +kind='connect' AND sport IS NOT NULL "
+                                                     "ORDER BY ts", (x["session"], ip)).fetchall()
+                port = next((c[1] for c in reversed(sess[x["session"]]) if c[0] <= x["ts"]), None)
+            pick.append((x["ts"], svc, what, port))
     utc = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    log_, where = [], ("[%s]" % ip if ":" in ip else ip)
-    for x in pick[:lines]:
-        ts, port = x["ts"], x["sport"]
-        if x["kind"] == "tarpit":                  # logged when it closed: a = seconds, b = source port
-            try:
-                ts -= max(0.0, min(float(x["a"]), MAX_DURATION))
-            except (TypeError, ValueError):
-                pass
-            port = x["b"] if re.fullmatch(r"[0-9]{1,5}", x["b"] or "") else None
-        svc, what = rep_line(x)
-        log_.append((ts, "%s  %s  %s  %s" % (utc(ts), "%s:%s" % (where, port) if port else ip, svc, what)))
-    log_.sort()
-    first = min([first] + [t for t, _l in log_])
+    where = "[%s]" % ip if ":" in ip else ip
+    log_ = [(t, "%s  %s  %s  %s" % (utc(t), "%s:%s" % (where, port) if port else ip, svc, what)) for t, svc, what, port in pick[:30]]
     facts = [(n.get("connect", 0) + n.get("tarpit", 0), "SSH/Telnet connection"), (n.get("login_ok", 0) + n.get("login_fail", 0), "SSH/Telnet login attempt"),
              (n.get("cmd", 0), "command"), (n.get("file", 0), "file placed on the server"), (n.get("tcpip", 0), "attempt to use it as a proxy"),
-             (n.get("exploit", 0), "exploit attempt"), (n.get("canary", 0) + more, "request or login attempt on other services")]
+             (n.get("exploit", 0), "exploit attempt"), (n.get("canary", 0), "request or login attempt on other services")]
     own = report_own(con)
-    # Connections alone are a scan, not an attack: say no more than the lines show.
-    attack = set(n) - {"connect", "canary", "tarpit"} or any(" login attempt, " in l or " tried to relay mail: " in l for _t, l in log_) or con.execute(
-        "SELECT 1 FROM webhits WHERE ip=? AND ts>=? AND level='exploit' LIMIT 1", (ip, since)).fetchone()
-    out = ["Hello,", ""] + (["The address %s in your network attacked my server. It is most likely a" % ip, "compromised machine. Please look into it and inform your customer."]
-                            if attack else ["The address %s in your network scanned my server without permission." % ip, "Please look into it: the machine may be compromised."])
-    out += ["",
-           "Source address: %s" % ip] + (["Target address: %s" % own] if own else [])
-    out += ["First seen:     %s UTC" % utc(first), "Last seen:      %s UTC" % utc(last), "", "In this period (at most %d days):" % REPORT_DAYS]
-    out += ["- %s: %d" % (t, c) for c, t in facts if c]
-    out += ["", "Log lines (a selection, times in UTC, source address:port where known):", ""] + [l for _t, l in log_]
-    out += ["", "The server is a honeypot: it has no real users, so nobody has a reason to log in.",
+    # Connections alone are a scan, not an attack: decided by what is stored, never by words an attacker wrote.
+    q = lambda sql: con.execute("SELECT a, b FROM events WHERE " + tcp + " AND ts>=? AND kind='canary' AND " + sql + " LIMIT 200", (ip, since)).fetchall()
+    attack = (set(n) - {"connect", "canary", "tarpit"} or q("b LIKE '{\"VNC Password\"%'") or q("src='traps' AND b LIKE 'relay: %'")
+              or any(canary_is_login(a, b) for a, b in q("b LIKE '% / %'"))
+              or con.execute("SELECT 1 FROM webhits WHERE ip=? AND ts>=? AND level='exploit' LIMIT 1", (ip, since)).fetchone())
+    head = ["Hello,", ""] + (["The address %s in your network attacked my server. It is most likely a" % ip, "compromised machine. Please look into it and inform your customer."]
+                             if attack else ["The address %s in your network scanned my server without permission." % ip, "Please look into it: the machine may be compromised."])
+    head += ["", "Source address: %s" % ip] + (["Target address: %s" % own] if own else [])
+    head += ["First seen:     %s UTC" % utc(first), "Last seen:      %s UTC" % utc(last), "", "In this period (at most %d days):" % REPORT_DAYS]
+    head += ["- %s: %s%d" % (t, "at least " if more and "other services" in t else "", c) for c, t in facts if c]
+    head += ["", "Log lines (a selection, times in UTC, source address:port where known):", ""]
+    tail = ["", "The server is a honeypot: it has no real users, so nobody has a reason to log in.",
             "Every line comes from a completed TCP connection, so the source address is not forged.",
-            "Passwords and some values are hidden, and links are written as hxxp."]
+            "Login passwords and some values are hidden, and links are written as hxxp."]
     a = ab_get(con, ip)
     if a and a["email"]:                           # their terms ask for this line
-        out.append("The abuse contact was found with the Abusix Abuse Contact DB (abusix.com/contactdb).")
-    out += ["", "Regards", ""]
-    return "\n".join(out)
+        tail.append("The abuse contact was found with the Abusix Abuse Contact DB (abusix.com/contactdb).")
+    return head, log_, tail + ["", "Regards", ""]
+
+
+def report_text(parts, lines=30):
+    head, log_, tail = parts
+    return "\n".join(head + [x[1] for x in sorted(log_[:lines])] + tail)
+
+
+def abuse_report(con, ip):
+    parts = report_parts(con, ip)
+    return report_text(parts) if parts else None
+
+
+def report_mailto(email, ip, parts):
+    # As many log lines as fit. An address so long that not even the text fits gets the subject only.
+    for n in range(len(parts[1]), -1, -1):
+        href = "mailto:%s?%s" % (email, urllib.parse.urlencode({"subject": "Abuse from %s" % ip, "body": report_text(parts, n).replace("\n", "\r\n")},
+                                                               quote_via=urllib.parse.quote))
+        if len(href) <= REPORT_MAILTO:
+            return href
+    return "mailto:%s?subject=%s" % (email, urllib.parse.quote("Abuse from %s" % ip))
 
 
 def v_report(ip):
@@ -3613,19 +3677,13 @@ def v_report(ip):
     if not r:
         return None
     back = '<p class="links"><a href="/ip/%s">← %s</a></p>' % (esc(urllib.parse.quote(ip, safe=":")), esc(ip))
-    text = abuse_report(con, ip)
-    if not text:
+    parts = report_parts(con, ip)
+    if not parts:
         return page("Abuse report", back + '<h1>Abuse report</h1><p class=muted>Nothing to report: no completed connection from this address.</p>', "/ips")
     a = ab_get(con, ip)
     mail = '<p class=muted>No abuse contact known for this address. Look it up at your regional registry (RIPE, ARIN, APNIC).</p>'
     if a and a["email"]:
-        href, n = "", 30
-        while True:
-            href = "mailto:%s?%s" % (a["email"], urllib.parse.urlencode({"subject": "Abuse from %s" % ip, "body": abuse_report(con, ip, n).replace("\n", "\r\n")},
-                                                                        quote_via=urllib.parse.quote))
-            if len(href) <= REPORT_MAILTO or n == 1:
-                break
-            n -= 1
+        href = report_mailto(a["email"], ip, parts)
         mail = ('<p>Send to <span class=mono>%s</span> · <a href="%s">Open as e-mail</a> <span class=muted>(with fewer log lines if the report is long: '
                 'paste the copied text for all of them)</span></p>' % (esc(a["email"]), esc(href)))
     warn = ""
@@ -3640,7 +3698,7 @@ def v_report(ip):
             '<a href="%s">Download</a></span></div><pre class="rep">%s</pre></div>'
             '<p class="muted small">Read it before you send it. Nothing is sent by itself. Your own address is %s: '
             '<a href="/settings#abuse">change</a>.</p>'
-            % (back, warn, mail, esc(report_url(ip, ".txt")), esc(report_url(ip, ".txt")), esc(text), "included" if report_own(con) else "left out"))
+            % (back, warn, mail, esc(report_url(ip, ".txt")), esc(report_url(ip, ".txt")), esc(report_text(parts)), "included" if report_own(con) else "left out"))
     return page("Abuse report", body, "/ips")
 
 
@@ -4422,21 +4480,26 @@ def meta_json(con, k, kind):
 
 
 def sync_budget(con, rows, now=None):
-    # The rows that fit today's limits, and the hashes of the ones that have to wait (they are read again next sync).
-    # The very first sync is free: it brings the history the honeypot already has.
-    if not get_meta(con, "last_success") or not rows or not (NEW_IPS_DAY or EVENTS_DAY):
-        return rows, set()
+    # (rows that fit today's limits, hashes of the ones that wait, today's counters). The caller saves the counters once the
+    # rows are stored, so a failed write costs nothing. Waiting lines are read again for as long as the honeypot still sends
+    # them. The very first sync is free: it brings the history the honeypot already has.
     day = utc_day(now or time.time())
     st = meta_json(con, "sync_day", dict)
-    if st.get("day") != day:
-        st = {"day": day, "ips": 0, "events": 0}
-    known, new_ips, events, keep, held = {}, int(st["ips"]), int(st["events"]), [], set()
+    count = lambda k: st[k] if st.get("day") == day and type(st.get(k)) is int and st[k] >= 0 else 0
+    new_ips, events = count("ips"), count("events")
+    known, batch, keep, held = {}, set(), [], set()
+    if not get_meta(con, "last_success") or not (NEW_IPS_DAY or EVENTS_DAY):
+        keep, rows = rows, []
+    cutoff = time.time() - RETENTION_DAYS * 86400 if RETENTION_DAYS > 0 else 0
     for x in rows:
         h, ip = x[0], x[2]
-        # After a restart the export sends everything again: lines already handled cost nothing.
-        if con.execute("SELECT 1 FROM events WHERE h=?", (h,)).fetchone() or con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone():
-            keep.append(x)
+        # Costs nothing: too old to be stored, twice in this export, or (after a restart) already handled.
+        if x[1] < cutoff or h in batch or con.execute("SELECT 1 FROM events WHERE h=?", (h,)).fetchone() or \
+                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone():
+            if h not in held:
+                keep.append(x)
             continue
+        batch.add(h)
         if ip not in known:
             known[ip] = con.execute("SELECT 1 FROM ips WHERE ip=?", (ip,)).fetchone() is not None
         if (EVENTS_DAY and events >= EVENTS_DAY) or (NEW_IPS_DAY and not known[ip] and new_ips >= NEW_IPS_DAY):
@@ -4447,13 +4510,12 @@ def sync_budget(con, rows, now=None):
             new_ips += 1
         events += 1
         keep.append(x)
-    set_meta(con, "sync_day", json.dumps({"day": day, "ips": new_ips, "events": events, "held": len(held)}))
-    return keep, held
+    return keep, held, {"day": day, "ips": new_ips, "events": events, "held": len(held)}
 
 
 def sync_budget_problem(con, now=None):
     st = meta_json(con, "sync_day", dict)
-    if st.get("day") != utc_day(now or time.time()) or not st.get("held"):
+    if st.get("day") != utc_day(now or time.time()) or not all(type(st.get(k)) is int for k in ("ips", "events", "held")) or not st["held"]:
         return ""
     return ("The honeypot sent more than the daily limit (%s new addresses and %s events today): %s log lines wait. If the honeypot is fine, raise "
             "HUGINN_NEW_IPS_DAY or HUGINN_EVENTS_DAY; if not, it may be taken over" % (num(int(st["ips"])), num(int(st["events"])), num(int(st["held"]))))
@@ -4462,48 +4524,66 @@ def sync_budget_problem(con, now=None):
 BL_JUMP = 500                         # fewer new addresses than this are never a jump
 
 
+def day_no(day):
+    # A "2026-12-08" day as a number, None for anything else.
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").toordinal()
+    except (ValueError, TypeError):
+        return None
+
+
+def day_series(v, today, days):
+    # [(day number, value)] of the last `days` days from a saved [["2026-12-08", 123], ...]; damaged entries are left out.
+    out = [(day_no(x[0]), x[1]) for x in (v if isinstance(v, list) else []) if isinstance(x, list) and len(x) == 2 and type(x[1]) is int]
+    return sorted((d, n) for d, n in out if d is not None and today - days < d <= today)
+
+
 def blocklist_problem(con, now=None):
     # Once an hour: the size of the blocklist with the saved defaults, against its own growth over the last two weeks.
     now = now or time.time()
     st = meta_json(con, "bl_growth", dict)
-    if now - float(st.get("at") or 0) < 3600 and now >= float(st.get("at") or 0):
-        return st.get("problem") or ""
+    at = st.get("at") if isinstance(st.get("at"), (int, float)) else 0
+    old = st.get("problem") if isinstance(st.get("problem"), str) else ""
+    if 0 <= now - at < 3600:
+        return old
     conf, fw = settings(con), fw_raw(con)
     sig = json.dumps([conf["bl_min"], conf["bl_days"], tor_bl(con), bool(fw.get("on") and fw.get("bl")), fw.get("bl_min"), BL_MAX])
     n, day = len(blocklist_ips(con, int(conf["bl_min"]), int(conf["bl_days"]), False, True)), utc_day(now)
-    hist = st.get("hist") if st.get("sig") == sig and isinstance(st.get("hist"), list) else []      # other settings: start over
-    if not hist or hist[-1][0] != day:
-        hist = (hist + [[day, n]])[-16:]                                                             # the first size of each day
+    today, same = day_no(day), st.get("sig") == sig
+    sizes = dict(day_series(st.get("hist"), today, 16)) if same else {}         # other settings: start over
+    sizes.setdefault(today, n)                                                  # the first size of each day
+    # Growth per day, only between two days in a row: after a pause there is nothing to compare with.
+    usual = [sizes[d] - sizes[d - 1] for d in sizes if d < today and d - 1 in sizes]
     problem = ""
     if n >= BL_MAX:
-        problem = "The blocklist is full (%s addresses, HUGINN_BL_MAX): the lowest scores are left out" % num(n)
-    elif len(hist) >= 5:
-        sizes = [x[1] for x in hist]
-        usual = max([b - a for a, b in zip(sizes[:-2], sizes[1:-1])] + [0])
-        grown = n - sizes[-2]                                                                        # since the start of yesterday
-        if grown > max(BL_JUMP, 3 * usual):
+        problem = "The blocklist has reached its limit (%s addresses, HUGINN_BL_MAX): lower scores are left out" % num(n)
+    elif len(usual) >= 3 and today - 1 in sizes:
+        grown, most = n - sizes[today - 1], max(usual + [0])                    # since the start of yesterday
+        if grown > max(BL_JUMP, 3 * most) * (.8 if old and same else 1):        # an alert does not flicker around the limit
             problem = ("The blocklist grew by %s addresses since yesterday, to %s (usually at most %s a day). Look at the newest attackers before "
-                       "your firewall loads it" % (num(grown), num(n), num(usual)))
-    set_meta(con, "bl_growth", json.dumps({"at": now, "sig": sig, "hist": hist, "problem": problem}))
+                       "your firewall loads it" % (num(grown), num(n), num(most)))
+    set_meta(con, "bl_growth", json.dumps({"at": now, "sig": sig, "problem": problem,
+                                           "hist": [[datetime.fromordinal(d).strftime("%Y-%m-%d"), v] for d, v in sorted(sizes.items())]}))
     return problem
 
 
 def disk_growth(con):
     # (free bytes, growth per day over the last two weeks or None, days measured)
-    hist = meta_json(con, "data_sizes", list)[-15:]
+    hist = day_series(meta_json(con, "data_sizes", list), day_no(utc_day(time.time())), 15)
     st = os.statvfs(DATA)
     free = st.f_bavail * st.f_frsize
     if len(hist) < 3:
         return free, None, 0
-    days = (time.mktime(time.strptime(hist[-1][0], "%Y-%m-%d")) - time.mktime(time.strptime(hist[0][0], "%Y-%m-%d"))) / 86400
+    days = hist[-1][0] - hist[0][0]
     return free, ((hist[-1][1] - hist[0][1]) / days if days > 0 else 0), days
 
 
 def disk_problem(con):
     free, per_day, _days = disk_growth(con)
-    if free < 500 * 1048576:
+    more = 1.2 if meta_json(con, "health_now", dict).get("disk") else 1          # some margin before it is over
+    if free < 500 * 1048576 * more:
         return "The data disk is nearly full: %s MB free" % num(int(free / 1048576))
-    if per_day and per_day > 0 and free / per_day < 7:
+    if per_day and per_day > 0 and free / per_day < 7 * more:
         return "The data disk is full in about %d days (%s MB free, grows %s MB a day)" % (free / per_day, num(int(free / 1048576)), num(int(per_day / 1048576)))
     return ""
 
@@ -4868,7 +4948,7 @@ def health_check(con, now=None):
             p = fn()
         except Exception as e:                         # one broken check must not stop the others
             log("error", "health_check", repr(e), check=k)
-            continue
+            p = meta_json(con, "health_now", dict).get(k)   # unknown is not "back to normal"
         if p:
             issues[k] = p
     for k in protection_missing(con):                  # one key each: a second loss later alerts again
@@ -5025,8 +5105,9 @@ def collector_loop():
             text = fetch_export()
             rows, hashes = parse_export(text, skip)
             apply_honeypot_meta(con, parse_export.meta)
-            rows, held = sync_budget(con, rows)
+            rows, held, budget = sync_budget(con, rows)
             n = store(con, rows)
+            set_meta(con, "sync_day", json.dumps(budget))
             store_files(con, parse_export.files)
             store_mails(con, parse_export.mails)
             store_sports(con, parse_export.sports)
@@ -7192,7 +7273,7 @@ def export_ip(ip):
         "manual_rule": {"rule": f["flag"], "note": f["note"]} if f else None,
         "sessions": [{k: s[k] for k in s.keys() if k not in ("start", "end")} | {"start": iso(s["start"]), "end": iso(s["end"]),
                       "persona": PERSONA.get(s["port"] or 0)} for s in sess],
-        "events": [{"time": iso(x["ts"]), "source": x["src"], "kind": x["kind"], "session": x["session"], "a": x["a"], "b": x["b"], "source_port": x["sport"]} for x in evs],
+        "events": [{"time": iso(x["ts"]), "source": x["src"], "kind": x["kind"], "session": x["session"], "a": x["a"], "b": x["b"], "source_port": event_port(x)} for x in evs],
         "ids_alerts": [{"day": x["day"], "sid": x["sid"], "severity": x["sev"], "signature": x["sig"], "class": x["cat"], "proto": x["proto"],
                         "port": x["port"], "hits": x["n"], "first": iso(x["first"]), "last": iso(x["last"])}
                        for x in con.execute("SELECT * FROM ids WHERE ip=? ORDER BY first", (ip,))],
@@ -10879,10 +10960,10 @@ def import_files(paths):
                     buf.append(line.rstrip("\n"))
                     if len(buf) >= 20000:
                         rows, _ = parse_export("##%s\n" % section + "\n".join(buf), set())
-                        n_rows += len(rows); n_new += store(con, rows); buf = []
+                        n_rows += len(rows); n_new += store(con, rows); store_sports(con, parse_export.sports); buf = []
                 if buf:
                     rows, _ = parse_export("##%s\n" % section + "\n".join(buf), set())
-                    n_rows += len(rows); n_new += store(con, rows)
+                    n_rows += len(rows); n_new += store(con, rows); store_sports(con, parse_export.sports)
         except (OSError, EOFError, zlib.error) as e:
             failed = True
             print("%s: FAILED after %d lines (%d rows stored): %s" % (name, n_lines, n_new, e), flush=True)

@@ -68,7 +68,7 @@ trap 'rm -rf "$WORK"' EXIT
 # 1. Which Suricata the honeypot runs: ET Open is built per version.
 ver_line="$(ssh "${SSH_OPTS[@]}" -p "$PORT" "$USER_@$HOST" 'suricata -V' 2>&1)" \
   || fail "SSH to the honeypot or suricata -V did not work: $(printf '%s' "$ver_line" | tail -1)"
-VER="$(printf '%s' "$ver_line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+VER="$(printf '%s' "$ver_line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
 [ -n "$VER" ] || fail "could not read the Suricata version from: $ver_line"
 log "honeypot $HOST runs Suricata $VER"
 
@@ -76,7 +76,7 @@ log "honeypot $HOST runs Suricata $VER"
 URL="$ET_BASE/suricata-$VER/emerging.rules.tar.gz"
 curl -fsSL -m 300 --retry 2 -o "$WORK/emerging.rules.tar.gz" "$URL" || fail "download failed: $URL"
 curl -fsSL -m 60 --retry 2 -o "$WORK/md5" "$URL.md5" || fail "download failed: $URL.md5"
-want="$(grep -oE '^[0-9a-f]{32}' "$WORK/md5" | head -1)"
+want="$(grep -oE '^[0-9a-f]{32}' "$WORK/md5" | head -1 || true)"
 have="$(md5sum "$WORK/emerging.rules.tar.gz" | cut -d' ' -f1)"
 [ -n "$want" ] && [ "$want" = "$have" ] || fail "the archive does not match ET's md5 (broken or partial download)"
 gzip -t "$WORK/emerging.rules.tar.gz" 2>/dev/null || fail "the archive is not valid gzip"

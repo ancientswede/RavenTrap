@@ -13,26 +13,47 @@ class Budget(Mem):
     def rows(self, n, tag="r", ts=None):
         return [event("%s%d" % (tag, i), (ts or time.time()) - i, ip="45.11.%d.%d" % (i // 250, i % 250 + 1)) for i in range(n)]
 
+    def go(self, rows, now):
+        keep, held, st = app.sync_budget(self.con, rows, now)
+        app.set_meta(self.con, "sync_day", json.dumps(st))
+        return keep, held
+
+    def test_codex_120(self):
+        app.set_meta(self.con, "last_success", "1")
+        a, b, c = self.rows(3)
+        with patch.object(app, "NEW_IPS_DAY", 2), patch.object(app, "EVENTS_DAY", 0):
+            app.sync_budget(self.con, [a, b], NOON)                                     # never stored: costs nothing
+            self.assertEqual(len(self.go([a, a, b, c, c], NOON)[1]), 1)
+            self.assertTrue(app.sync_budget_problem(self.con, NOON))
+            self.go([], NOON)                                                           # the export is empty again
+            self.assertFalse(app.sync_budget_problem(self.con, NOON))
+            app.set_meta(self.con, "sync_day", json.dumps({"day": app.utc_day(NOON), "held": 3}))
+            self.assertFalse(app.sync_budget_problem(self.con, NOON))
+            self.assertEqual(len(app.sync_budget(self.con, [a, b], NOON)[0]), 2)
+            with patch.object(app, "RETENTION_DAYS", 7):
+                old = self.rows(5, "old", time.time() - 9 * DAY)
+                self.assertFalse(app.sync_budget(self.con, old + [a, b], NOON + DAY)[1])
+
     def test_new_addresses_wait_and_come_back(self):
         rows = self.rows(30)
         with patch.object(app, "NEW_IPS_DAY", 10), patch.object(app, "EVENTS_DAY", 0):
-            self.assertEqual(app.sync_budget(self.con, rows), (rows, set()))            # first sync: the history is free
+            self.assertEqual(app.sync_budget(self.con, rows)[:2], (rows, set()))        # first sync: the history is free
             app.set_meta(self.con, "last_success", "1")
-            keep, held = app.sync_budget(self.con, rows, NOON)
+            keep, held = self.go(rows, NOON)
             self.assertEqual((len(keep), len(held)), (10, 20))
             app.store(self.con, keep)
             self.assertIn("20 log lines wait", app.sync_budget_problem(self.con, NOON))
-            keep, held = app.sync_budget(self.con, rows, NOON)                          # sent again: known lines are free
+            keep, held = self.go(rows, NOON)                          # sent again: known lines are free
             self.assertEqual((len(keep), len(held)), (10, 20))
             same = [event("more", time.time(), ip=rows[0][2])]
             self.assertEqual(app.sync_budget(self.con, same, NOON)[0], same)            # a known attacker still gets in
-            keep, held = app.sync_budget(self.con, rows, NOON + DAY)
+            keep, held = self.go(rows, NOON + DAY)
             self.assertEqual((len(keep), len(held)), (20, 10))
 
     def test_events(self):
         app.set_meta(self.con, "last_success", "1")
         with patch.object(app, "NEW_IPS_DAY", 0), patch.object(app, "EVENTS_DAY", 5):
-            keep, held = app.sync_budget(self.con, self.rows(8), NOON)
+            keep, held = self.go(self.rows(8), NOON)
         self.assertEqual((len(keep), len(held)), (5, 3))
 
 
@@ -52,7 +73,18 @@ class Blocklist(Mem):
     def test_new_install_and_full_list(self):
         self.assertEqual(self.run_days([0, 2000, 4000]), [""] * 3)
         with patch.object(app, "BL_MAX", 100):
-            self.assertIn("full", self.run_days([100], NOON + 9 * DAY)[0])
+            self.assertIn("limit", self.run_days([100], NOON + 9 * DAY)[0])
+
+    def test_codex_120_pause_flicker_and_damage(self):
+        self.run_days([1000, 1010, 1020, 1030, 1040])
+        self.assertEqual(self.run_days([9000], NOON + 14 * DAY), [""])                 # nothing from yesterday to compare with
+        app.set_meta(self.con, "bl_growth", json.dumps({"at": "damaged", "hist": [["x", 1], 5]}))
+        self.assertEqual(self.run_days([1000, 1010, 1020, 1030, 1040]), [""] * 5)
+        got = []
+        for i, n in enumerate((1600, 1520, 1300)):
+            with patch.object(app, "blocklist_ips", lambda *a, **k: ["x"] * n):
+                got.append(bool(app.blocklist_problem(self.con, NOON + 5 * DAY + i * 3700)))
+        self.assertEqual(got, [True, True, False])
 
     def test_other_settings_start_over(self):
         self.run_days([1000] * 6)

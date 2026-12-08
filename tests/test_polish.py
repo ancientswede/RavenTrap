@@ -146,7 +146,7 @@ class Growth(Base):
     def test_forecast(self):
         self.assertIn("a forecast after three days", app.growth_note(self.con))
         with self.con:
-            app.set_meta(self.con, "data_sizes", json.dumps([["2026-11-01", 100 << 20], ["2026-11-05", 140 << 20], ["2026-11-11", 200 << 20]]))
+            app.set_meta(self.con, "data_sizes", json.dumps([[app.utc_day(app.time.time() - d * 86400), n << 20] for d, n in ((10, 100), (6, 140), (0, 200))]))
         note = app.growth_note(self.con)
         self.assertIn("grows about 10.0 MB a day", note)
         self.assertIn("full in about", note)
