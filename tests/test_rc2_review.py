@@ -323,14 +323,14 @@ class HealthAlerts(Mem):
         def down(*a):
             raise OSError("ntfy down")
         with mock.patch.object(app, "protection_missing", lambda c: ["traps"]), mock.patch.object(app, "NTFY_URL", "http://127.0.0.1:9/x"), \
-                mock.patch.object(app, "settings", lambda c=None: {"notify": True}), mock.patch.object(app, "ntfy_post", down), \
+                mock.patch.object(app, "settings", lambda c=None: {"notify": True, "bl_min": 3, "bl_days": 30}), mock.patch.object(app, "ntfy_post", down), \
                 mock.patch.object(app, "health_sources", lambda c, n: {}):
             app.health_check(self.con)
         self.assertIn("prot:traps", json.loads(app.get_meta(self.con, "health_now")))
         self.assertNotIn("prot:traps", json.loads(app.get_meta(self.con, "health_alerted")))
         sent = []
         with mock.patch.object(app, "protection_missing", lambda c: ["traps"]), mock.patch.object(app, "NTFY_URL", "http://127.0.0.1:9/x"), \
-                mock.patch.object(app, "settings", lambda c=None: {"notify": True}), mock.patch.object(app, "ntfy_post", lambda *a: sent.append(a)), \
+                mock.patch.object(app, "settings", lambda c=None: {"notify": True, "bl_min": 3, "bl_days": 30}), mock.patch.object(app, "ntfy_post", lambda *a: sent.append(a)), \
                 mock.patch.object(app, "health_sources", lambda c, n: {}):
             app.health_check(self.con)
         self.assertEqual(len(sent), 1)

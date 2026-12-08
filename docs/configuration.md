@@ -13,6 +13,8 @@ All settings are environment variables in `/opt/huginn/.env`. See [`.env.example
 | `HUGINN_POLL` | `120` | Seconds between syncs, at least `30` |
 | `HUGINN_RETENTION_DAYS` | `180` | Days of history kept, at least `7` (1–6 count as 7); `0` or a negative number keeps everything forever. The Account page shows the value in use |
 | `HUGINN_DECOY_CAP` | `2000` | Decoy-service events stored per IP, service and day; the rest are only counted. `0` stores everything |
+| `HUGINN_NEW_IPS_DAY` | `5000` | Most new attacker addresses stored per UTC day. A honeypot that is taken over can write any log line; this keeps it from filling the blocklist in one go. Lines over the limit wait for the next day, with an alert. `0` = no limit |
+| `HUGINN_EVENTS_DAY` | `1000000` | Most events stored per UTC day, in the same way. `0` = no limit |
 | `HUGINN_RETURN_DAYS` | `7` | Starting value for the quiet days before an address counts as `returned`; change it under Settings |
 | `HUGINN_DB_BACKUPS` | `3` | Automatic copies of the database to keep; `0` turns them off |
 | `HUGINN_DB_BACKUP_HOURS` | `24` | Hours between those copies |

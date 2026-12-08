@@ -16,7 +16,12 @@ CHANGELOG = [
      '- Only completed TCP connections count, so the source address is not forged\n'
      '- The attacker\'s source port is stored from now on, and is in the JSON and CSV exports (source_port)\n'
      '- Settings, Lookups, Abuse reports: your own public address in the report, if you want (off by default)\n'
-     '- tools/push-suricata-rules.sh: fresh Suricata rules for a honeypot without internet'),
+     '- Daily limits on what the honeypot may add: 5,000 new addresses and 1,000,000 events (HUGINN_NEW_IPS_DAY, '
+     'HUGINN_EVENTS_DAY). What is over waits for the next day, and you get an alert\n'
+     '- An alert when the blocklist suddenly grows far more than usual, or is full\n'
+     '- An alert when the data disk is nearly full; Account shows what takes the most space in the database\n'
+     '- Failed logins to RavenTrap over IPv6 are counted per /64 network, not per address\n'
+     '- tools/push-suricata-rules.sh: fresh Suricata rules for a honeypot without internet. The warning about old rules names it'),
     ('1.1.1', '2026-12-06',
      'Firewall log fixes from a review of 1.1.0, and a warning when the honeypot\'s Suricata rules get old.\n'
      '- Not counted as knocks any more: the router\'s own outgoing traffic (Linux IN= OUT=wan, RouterOS output chain), '
@@ -480,6 +485,17 @@ try:
     DECOY_CAP = max(0, int(os.environ.get("HUGINN_DECOY_CAP", "2000")))
 except ValueError:
     DECOY_CAP = 2000
+def _limit(name, default):
+    try:
+        return max(0, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
+# What the honeypot may add in one UTC day (1.2): a honeypot that is taken over can write any log line, so it must not be
+# able to fill the database or the blocklist in one go. Lines over the limit wait in the export. 0 = no limit.
+NEW_IPS_DAY = _limit("HUGINN_NEW_IPS_DAY", 5000)
+EVENTS_DAY = _limit("HUGINN_EVENTS_DAY", 1000000)
 # An attacker seen again after this many quiet UTC days (nothing at all from it) gets "returned"; one that then gets further
 # than it ever did before (say only knocked, then ran commands) also gets "stepped-up". 0.45, from a LinkedIn comment:
 # a home connection is worth most as a proxy, and the checks are often followed later by "specific tasks".
@@ -4396,6 +4412,124 @@ def trim_decoys(con):
     return len(touched)
 
 
+def meta_json(con, k, kind):
+    # A JSON value Huginn keeps in meta, or an empty one when it is missing or damaged.
+    try:
+        v = json.loads(get_meta(con, k, "") or "null")
+    except ValueError:
+        v = None
+    return v if isinstance(v, kind) else kind()
+
+
+def sync_budget(con, rows, now=None):
+    # The rows that fit today's limits, and the hashes of the ones that have to wait (they are read again next sync).
+    # The very first sync is free: it brings the history the honeypot already has.
+    if not get_meta(con, "last_success") or not rows or not (NEW_IPS_DAY or EVENTS_DAY):
+        return rows, set()
+    day = utc_day(now or time.time())
+    st = meta_json(con, "sync_day", dict)
+    if st.get("day") != day:
+        st = {"day": day, "ips": 0, "events": 0}
+    known, new_ips, events, keep, held = {}, int(st["ips"]), int(st["events"]), [], set()
+    for x in rows:
+        h, ip = x[0], x[2]
+        # After a restart the export sends everything again: lines already handled cost nothing.
+        if con.execute("SELECT 1 FROM events WHERE h=?", (h,)).fetchone() or con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone():
+            keep.append(x)
+            continue
+        if ip not in known:
+            known[ip] = con.execute("SELECT 1 FROM ips WHERE ip=?", (ip,)).fetchone() is not None
+        if (EVENTS_DAY and events >= EVENTS_DAY) or (NEW_IPS_DAY and not known[ip] and new_ips >= NEW_IPS_DAY):
+            held.add(h)
+            continue
+        if not known[ip]:
+            known[ip] = True
+            new_ips += 1
+        events += 1
+        keep.append(x)
+    set_meta(con, "sync_day", json.dumps({"day": day, "ips": new_ips, "events": events, "held": len(held)}))
+    return keep, held
+
+
+def sync_budget_problem(con, now=None):
+    st = meta_json(con, "sync_day", dict)
+    if st.get("day") != utc_day(now or time.time()) or not st.get("held"):
+        return ""
+    return ("The honeypot sent more than the daily limit (%s new addresses and %s events today): %s log lines wait. If the honeypot is fine, raise "
+            "HUGINN_NEW_IPS_DAY or HUGINN_EVENTS_DAY; if not, it may be taken over" % (num(int(st["ips"])), num(int(st["events"])), num(int(st["held"]))))
+
+
+BL_JUMP = 500                         # fewer new addresses than this are never a jump
+
+
+def blocklist_problem(con, now=None):
+    # Once an hour: the size of the blocklist with the saved defaults, against its own growth over the last two weeks.
+    now = now or time.time()
+    st = meta_json(con, "bl_growth", dict)
+    if now - float(st.get("at") or 0) < 3600 and now >= float(st.get("at") or 0):
+        return st.get("problem") or ""
+    conf, fw = settings(con), fw_raw(con)
+    sig = json.dumps([conf["bl_min"], conf["bl_days"], tor_bl(con), bool(fw.get("on") and fw.get("bl")), fw.get("bl_min"), BL_MAX])
+    n, day = len(blocklist_ips(con, int(conf["bl_min"]), int(conf["bl_days"]), False, True)), utc_day(now)
+    hist = st.get("hist") if st.get("sig") == sig and isinstance(st.get("hist"), list) else []      # other settings: start over
+    if not hist or hist[-1][0] != day:
+        hist = (hist + [[day, n]])[-16:]                                                             # the first size of each day
+    problem = ""
+    if n >= BL_MAX:
+        problem = "The blocklist is full (%s addresses, HUGINN_BL_MAX): the lowest scores are left out" % num(n)
+    elif len(hist) >= 5:
+        sizes = [x[1] for x in hist]
+        usual = max([b - a for a, b in zip(sizes[:-2], sizes[1:-1])] + [0])
+        grown = n - sizes[-2]                                                                        # since the start of yesterday
+        if grown > max(BL_JUMP, 3 * usual):
+            problem = ("The blocklist grew by %s addresses since yesterday, to %s (usually at most %s a day). Look at the newest attackers before "
+                       "your firewall loads it" % (num(grown), num(n), num(usual)))
+    set_meta(con, "bl_growth", json.dumps({"at": now, "sig": sig, "hist": hist, "problem": problem}))
+    return problem
+
+
+def disk_growth(con):
+    # (free bytes, growth per day over the last two weeks or None, days measured)
+    hist = meta_json(con, "data_sizes", list)[-15:]
+    st = os.statvfs(DATA)
+    free = st.f_bavail * st.f_frsize
+    if len(hist) < 3:
+        return free, None, 0
+    days = (time.mktime(time.strptime(hist[-1][0], "%Y-%m-%d")) - time.mktime(time.strptime(hist[0][0], "%Y-%m-%d"))) / 86400
+    return free, ((hist[-1][1] - hist[0][1]) / days if days > 0 else 0), days
+
+
+def disk_problem(con):
+    free, per_day, _days = disk_growth(con)
+    if free < 500 * 1048576:
+        return "The data disk is nearly full: %s MB free" % num(int(free / 1048576))
+    if per_day and per_day > 0 and free / per_day < 7:
+        return "The data disk is full in about %d days (%s MB free, grows %s MB a day)" % (free / per_day, num(int(free / 1048576)), num(int(per_day / 1048576)))
+    return ""
+
+
+def note_tables(con):
+    # Once a day: what takes the most space in the database, with its indexes. Not every SQLite build can tell (dbstat).
+    day = utc_day(time.time())
+    if meta_json(con, "table_sizes", dict).get("day") == day:
+        return
+    try:
+        rows = con.execute("SELECT COALESCE(m.tbl_name, d.name) t, SUM(d.pgsize) n FROM dbstat d LEFT JOIN sqlite_master m ON m.name=d.name "
+                           "WHERE d.aggregate=1 GROUP BY t ORDER BY n DESC LIMIT 5").fetchall()
+    except sqlite3.Error:
+        rows = []
+    set_meta(con, "table_sizes", json.dumps({"day": day, "top": [[x[0], x[1]] for x in rows]}))
+
+
+TABLE_LABELS = {"events": "events", "sessions": "sessions", "capped_seen": "repeated decoy tries", "fw": "firewall log", "ids": "Suricata alerts",
+                "ids_seen": "Suricata alerts (seen)", "webhits": "web attacks", "seen": "New page", "ips": "attackers", "enrich": "lookups", "mails": "relayed mail"}
+
+
+def tables_note(con):
+    top = meta_json(con, "table_sizes", dict).get("top") or []
+    return " · ".join("%s %.0f MB" % (TABLE_LABELS.get(t, t), n / 1048576) for t, n in top if n >= 1048576) or "not measured yet, or too small to matter"
+
+
 def note_size(con):
     # Once a day: how big the data folder is (database, WAL, backups, recordings), for the growth forecast on Account.
     day = utc_day(time.time())
@@ -4418,16 +4552,9 @@ def note_size(con):
 
 def growth_note(con):
     # "X GB free · grows about Y MB a day · full in about Z days", from the daily sizes of the last two weeks.
-    try:
-        hist = json.loads(get_meta(con, "data_sizes", "[]"))[-15:]
-    except ValueError:
-        hist = []
-    st = os.statvfs(DATA)
-    free = st.f_bavail * st.f_frsize
+    free, per_day, days = disk_growth(con)
     out = "%.1f GB free on the data disk" % (free / 1073741824)
-    if len(hist) >= 3:
-        days = (time.mktime(time.strptime(hist[-1][0], "%Y-%m-%d")) - time.mktime(time.strptime(hist[0][0], "%Y-%m-%d"))) / 86400
-        per_day = (hist[-1][1] - hist[0][1]) / days if days > 0 else 0
+    if per_day is not None:
         if per_day > 0:
             out += " · the data folder grows about %.1f MB a day · full in about %s days" % (per_day / 1048576, num(int(free / per_day)))
         else:
@@ -4685,7 +4812,8 @@ def health_label(key):
         port = key.split(":", 1)[1]
         name = PERSONA.get(int(port)) if port.isdigit() else None
         return "Cowrie port %s%s" % (port, " (%s)" % name if name else "")
-    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log", "ids_rules": "Suricata rules"}.get(key, key)
+    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log", "ids_rules": "Suricata rules",
+            "budget": "Daily limit", "blocklist": "Blocklist size", "disk": "Data disk"}.get(key, key)
 
 
 def health_limits(con):
@@ -4735,6 +4863,14 @@ def health_check(con, now=None):
     idp = ids_rules_problem(con, now)
     if idp:
         issues["ids_rules"] = idp
+    for k, fn in (("budget", lambda: sync_budget_problem(con, now)), ("blocklist", lambda: blocklist_problem(con, now)), ("disk", lambda: disk_problem(con))):
+        try:
+            p = fn()
+        except Exception as e:                         # one broken check must not stop the others
+            log("error", "health_check", repr(e), check=k)
+            continue
+        if p:
+            issues[k] = p
     for k in protection_missing(con):                  # one key each: a second loss later alerts again
         issues["prot:" + k] = "Missing on the honeypot: " + protection_label(k)
     try:
@@ -4889,6 +5025,7 @@ def collector_loop():
             text = fetch_export()
             rows, hashes = parse_export(text, skip)
             apply_honeypot_meta(con, parse_export.meta)
+            rows, held = sync_budget(con, rows)
             n = store(con, rows)
             store_files(con, parse_export.files)
             store_mails(con, parse_export.mails)
@@ -4896,7 +5033,7 @@ def collector_loop():
             store_ids(con, parse_export.ids)
             classify_web(con)
             note_sync(con, t0)
-            skip = hashes  # only set once everything is stored
+            skip = hashes - held  # only set once everything is stored
             set_meta(con, "last_ingest", t0)
             set_meta(con, "last_ingest_new", n)
             set_meta(con, "last_ingest_secs", round(time.time() - t0, 1))
@@ -4916,6 +5053,7 @@ def collector_loop():
             set_meta(con, "last_health_error", "%s %s" % (fmt_ts(time.time()), str(e)[:200]))
         try:
             note_size(con)
+            note_tables(con)
             notify(con)
             weekly_digest(con)
             check_update(con)
@@ -5400,8 +5538,20 @@ _fails = {}
 _fails_lock = threading.Lock()
 
 
+def attempt_key(ip):
+    # One IPv6 user has a whole /64 to pick addresses from, so that is what counts as one client.
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return ip
+    if a.version == 4 or a.ipv4_mapped:
+        return str(a if a.version == 4 else a.ipv4_mapped)
+    return str(ipaddress.ip_network((int(a) >> 64 << 64, 64)))
+
+
 def reserve_attempt(ip):
     # Counts the attempt BEFORE the password check, so parallel requests cannot get past the limit.
+    ip = attempt_key(ip)
     with _fails_lock:
         now = time.time()
         if len(_fails) > 10000:
@@ -5418,6 +5568,7 @@ def reserve_attempt(ip):
 
 def release_attempt(ip):
     # The password was right: this attempt does not count.
+    ip = attempt_key(ip)
     with _fails_lock:
         lst = _fails.get(ip)
         if lst:
@@ -7575,7 +7726,7 @@ def v_help():
             "but has no attacker page."),
         row("Settings, Honeypot", "Whether Suricata is on and running, how old its rules are, and the last 7 days, with a button to turn it on or off "
             "once it is set up on the honeypot. Rules are updated daily when the "
-            "honeypot has internet, otherwise with <span class=mono>--suricata-rules FILE</span>. A stopped Suricata is alerted like any other honeypot service."),
+            "honeypot has internet, otherwise with <span class=mono>tools/push-suricata-rules.sh</span> from a machine that has it, or <span class=mono>--suricata-rules FILE</span>. A stopped Suricata is alerted like any other honeypot service."),
     ]
     overview = [
         row("Time wasted", "Attacker time spent stuck in the tarpit plus time in fake shells. <i>stuck now</i>: tarpit connections still open."),
@@ -8595,6 +8746,8 @@ def v_blocklist(h, qs):
                sel("days", days, [(1, "24 hours"), (7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year")]),
                sel("research", "1" if research else "0", [("0", "Exclude"), ("1", "Include")]), sel("tor", "1" if tor else "0", [("0", "Exclude"), ("1", "Include")]), sel("v6", "1" if v6 else "0", [("1", "Include"), ("0", "Exclude")])))
     preview = " ".join('<span class=mono>%s</span>' % esc(i) for i in ips[:300])
+    jump = meta_json(con, "health_now", dict).get("blocklist")
+    form = ('<p class="err">%s.</p>' % esc(jump) if jump else "") + form
     body = ('<h1>Blocklist <span class=muted>%s IPs</span></h1>%s'
             '<div class="grid"><div class="card span2"><h3>Feeds</h3><p class="muted small">Feed URLs contain a secret token and need no login — keep them on the LAN. '
             'Score: %s</p>%s'
@@ -8665,7 +8818,7 @@ def v_account(cur, ok="", err=""):
                  ("Session recordings", disk_note()),
                  ("Collection", health_note(con)),
                  ("Honeypot protection", protection_note(con)),
-                 ("Disk", esc(growth_note(con))),
+                 ("Disk", esc(growth_note(con))), ("Largest in the database", esc(tables_note(con))),
                  ("Repeated decoy tries", esc(capped_note(con))),
                  ("Sync gaps", gap_summary(con)),
                  ("Database backups", esc(backup_note(con))),
@@ -9100,7 +9253,7 @@ def ids_rules_problem(con, now=None):
     if age is None or age <= IDS_RULES_OLD:
         return ""
     return ("Suricata rules on the honeypot are %d days old: it cannot fetch new ones (no internet there?). "
-            "Load new ones with ./update-honeypot.sh --suricata-rules" % (age // 86400))
+            "Load new ones with tools/push-suricata-rules.sh from a machine with internet, or ./update-honeypot.sh --suricata-rules" % (age // 86400))
 
 
 def ids_card():
@@ -9135,7 +9288,7 @@ def ids_card():
             info += ('<p class="sp-help">The honeypot holds %s more alerts than one sync takes (%s): the oldest of them were not counted. '
                      'Usually one flood; it clears when eve.json rotates.</p>' % (num(st["dropped"]), num(20000)))
         if isinstance(rules, (int, float)) and time.time() - rules > IDS_RULES_OLD:
-            info += '<p class="sp-help">The rules are over two weeks old. Without internet on the honeypot: ./update-honeypot.sh --suricata-rules FILE.</p>'
+            info += '<p class="sp-help">The rules are over two weeks old. Without internet on the honeypot: run tools/push-suricata-rules.sh on a machine that has it (cron works), or ./update-honeypot.sh --suricata-rules FILE.</p>'
         button = form(False, "Turn off Suricata")
     return ('<div class="sp-panel" id="suricata"><div class="sp-ph"><h3>Suricata IDS</h3>%s</div>'
             '<p>Names known attacks by rule and CVE (Emerging Threats Open). Listens only; never blocks traffic.</p>%s'
