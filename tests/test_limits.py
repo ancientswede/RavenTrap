@@ -50,6 +50,19 @@ class Budget(Mem):
             keep, held = self.go(rows, NOON + DAY)
             self.assertEqual((len(keep), len(held)), (20, 10))
 
+    def test_old_counted_lines_are_not_counted_again(self):
+        # First counted while fresh, then the same lines come back after a restart when capped_seen has let go of them.
+        old = time.time() - 17 * DAY
+        rows = [event("o%d" % i, old + i / 100) for i in range(10)]
+        with patch.object(app, "DECOY_CAP", 3), patch.object(app, "RETENTION_DAYS", 0):
+            with patch.object(app.time, "time", lambda: old + 60):
+                app.store(self.con, rows)
+            for _ in range(3):
+                app.retention(self.con)
+                self.assertEqual(self.con.execute("SELECT COUNT(*) FROM capped_seen").fetchone()[0], 0)
+                app.store(self.con, rows)
+            self.assertEqual(tuple(self.con.execute("SELECT kept, dropped FROM capped").fetchone()), (3, 7))
+
     def test_events(self):
         app.set_meta(self.con, "last_success", "1")
         with patch.object(app, "NEW_IPS_DAY", 0), patch.object(app, "EVENTS_DAY", 5):

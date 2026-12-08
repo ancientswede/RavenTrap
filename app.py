@@ -21,6 +21,7 @@ CHANGELOG = [
      '- An alert when the blocklist suddenly grows far more than usual, or is full\n'
      '- An alert when the data disk is nearly full; Account shows what takes the most space in the database\n'
      '- Failed logins to RavenTrap over IPv6 are counted per /64 network, not per address\n'
+     '- Fixed: repeated decoy tries older than 15 days were counted again at every restart\n'
      '- tools/push-suricata-rules.sh: fresh Suricata rules for a honeypot without internet. The warning about old rules names it'),
     ('1.1.1', '2026-12-06',
      'Firewall log fixes from a review of 1.1.0, and a warning when the honeypot\'s Suricata rules get old.\n'
@@ -4395,6 +4396,15 @@ def decoy_keep(svc, b, memo):
 CAPPED_SEEN_DAYS = 15
 
 
+def cap_forgotten(con, x):
+    # A decoy line so old that capped_seen no longer remembers it, from a day where the cap counted lines: it was one of
+    # them. A quiet log keeps its lines in the export for weeks, and every restart counted these again (1.2).
+    if x[4] != "canary" or x[1] >= time.time() - CAPPED_SEEN_DAYS * 86400:
+        return False
+    return con.execute("SELECT 1 FROM capped WHERE ip=? AND svc=? AND day=? AND dropped>0 AND upto>=?",
+                       (x[2], x[6] or "", utc_day(x[1]), x[1])).fetchone() is not None
+
+
 def cap_rows(con, rows):
     # Decoy events beyond DECOY_CAP per IP, service and day are counted in `capped`, not stored, unless they hold something
     # that matters (decoy_keep). The export sends the newest lines again on every sync, so a row is known by its hash:
@@ -4412,7 +4422,7 @@ def cap_rows(con, rows):
             continue
         batch.add(r[0])
         if con.execute("SELECT 1 FROM events WHERE h=?", (r[0],)).fetchone() or \
-                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (r[0],)).fetchone():
+                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (r[0],)).fetchone() or cap_forgotten(con, r):
             continue
         key = (r[2], r[6] or "", utc_day(r[1]))
         st = state.get(key)
@@ -4495,7 +4505,7 @@ def sync_budget(con, rows, now=None):
         h, ip = x[0], x[2]
         # Costs nothing: too old to be stored, twice in this export, or (after a restart) already handled.
         if x[1] < cutoff or h in batch or con.execute("SELECT 1 FROM events WHERE h=?", (h,)).fetchone() or \
-                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone():
+                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone() or cap_forgotten(con, x):
             if h not in held:
                 keep.append(x)
             continue
