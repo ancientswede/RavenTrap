@@ -6,8 +6,17 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.1.1"
+HUGINN_VERSION = "1.2.0"
 CHANGELOG = [
+    ('1.2.0', '2026-12-08',
+     'Abuse report: evidence about one attacker, ready to send to its provider.\n'
+     '- Abuse report on every attacker page: what the address did in its last active week, in UTC, with the source ports and a '
+     'selection of log lines. Copy it, download it or open it as an e-mail. Nothing is sent by itself\n'
+     '- Passwords, bait values and the recipients of relayed mail are hidden, and links are made unclickable\n'
+     '- Only completed TCP connections count, so the source address is not forged\n'
+     '- The attacker\'s source port is stored from now on, and is in the JSON and CSV exports (source_port)\n'
+     '- Settings, Lookups, Abuse reports: your own public address in the report, if you want (off by default)\n'
+     '- tools/push-suricata-rules.sh: fresh Suricata rules for a honeypot without internet'),
     ('1.1.1', '2026-12-06',
      'Firewall log fixes from a review of 1.1.0, and a warning when the honeypot\'s Suricata rules get old.\n'
      '- Not counted as knocks any more: the router\'s own outgoing traffic (Linux IN= OUT=wan, RouterOS output chain), '
@@ -698,7 +707,7 @@ def research_flag(rdns, org, isp, hostnames, rdns_ok=None):
     return 1 if RESEARCH_RE.search(" ".join(str(v) for v in (org, isp) if v)) else 0
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS events(h TEXT PRIMARY KEY, ts REAL, ip TEXT, src TEXT, kind TEXT, session TEXT, a TEXT, b TEXT);
+CREATE TABLE IF NOT EXISTS events(h TEXT PRIMARY KEY, ts REAL, ip TEXT, src TEXT, kind TEXT, session TEXT, a TEXT, b TEXT, sport INTEGER);
 CREATE INDEX IF NOT EXISTS ev_ip ON events(ip, ts);
 CREATE INDEX IF NOT EXISTS ev_sess ON events(session);
 CREATE INDEX IF NOT EXISTS ev_kind ON events(kind, ts);
@@ -792,6 +801,8 @@ def init_db():
         con.execute("ALTER TABLE sessions ADD COLUMN tty TEXT")
     if "termsize" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN termsize TEXT")
+    if "sport" not in [r[1] for r in con.execute("PRAGMA table_info(events)")]:
+        con.execute("ALTER TABLE events ADD COLUMN sport INTEGER")         # 1.2: the attacker's source port, for abuse reports
     if "src" not in [r[1] for r in con.execute("PRAGMA table_info(capped)")]:
         con.execute("ALTER TABLE capped ADD COLUMN src TEXT")
     if not get_meta(con, "capped_seen_since"):     # 0.36: rows the old cap handled (ts <= upto) before this are not counted again
@@ -1331,6 +1342,16 @@ def p_traps(line):
 PARSERS = {"COWRIE": p_cowrie, "CANARY": p_canary, "ENDLESSH": p_endlessh, "TRAPS": p_traps}
 
 
+def source_port(line, kind):
+    # The attacker's source port. A Cowrie session has one, kept on its connect line; a decoy line has its own.
+    if kind not in ("connect", "canary"):
+        return None
+    p = json.loads(line).get("src_port")
+    if isinstance(p, str) and p.isascii() and p.isdigit() and len(p) < 6:
+        p = int(p)
+    return p if type(p) is int and 0 < p < 65536 else None
+
+
 def u8(x):
     # Text SQLite can store: JSON may hold lone surrogates (\ud800) that UTF-8 cannot encode, and one such field would
     # roll back the whole batch (Codex 049 M19). Other types pass through.
@@ -1345,7 +1366,7 @@ def u8(x):
 def parse_export(text, skip):
     rows, hashes, section = [], set(), None
     files, personas, bait, identities, mails, status, ids_lines = [], [], {}, [], [], [], []
-    ids_meta_lines = []
+    ids_meta_lines, sports = [], []
     seen = set()
     # Only "\n" ends a line. str.splitlines() also breaks on characters such as U+2028, which an attacker can send.
     for line in text.split("\n"):
@@ -1404,6 +1425,12 @@ def parse_export(text, skip):
         if r and sane_row(r):
             r = tuple(u8(x) for x in r)
             rows.append((h,) + r)
+            try:
+                port = source_port(line, r[3])
+            except Exception:
+                port = None
+            if port:
+                sports.append((port, h))
             if section == "TRAPS" and r[5] and r[6].startswith("relay: "):
                 try:
                     m = trap_mail(line)
@@ -1413,6 +1440,7 @@ def parse_export(text, skip):
                     mails.append(tuple(u8(x) for x in (h, r[6]) + m))
     parse_export.files = files
     parse_export.mails = mails
+    parse_export.sports = sports
     parse_export.ids, ids_rules = parse_ids(ids_lines[-20000:] + ids_meta_lines[-2:], skip, hashes)
     parse_export.ids = [tuple(u8(x) for x in r) for r in parse_export.ids]
     ids_dropped = max([int(x[8:]) for x in ids_meta_lines if x.startswith("dropped ") and x[8:].isascii() and x[8:].isdigit() and len(x) < 20] or [0])
@@ -2240,6 +2268,12 @@ def store_mails(con, mails):
                 con.execute("UPDATE events SET b=? WHERE h=?", (trunc(b, 600), h))
                 con.execute("INSERT OR IGNORE INTO mails(h, mail_from, subject, rcpts, helo, size, sample) VALUES(?,?,?,?,?,?,?)",
                             (h, frm, subj, rcpts, helo, size, sample))
+
+
+def store_sports(con, sports):
+    # Beside store(), like the mails: lines the export sends again after an upgrade get their port too.
+    with con:
+        con.executemany("UPDATE events SET sport=? WHERE h=? AND sport IS NULL", sports)
 
 
 def store_files(con, files):
@@ -3435,19 +3469,191 @@ def ab_get(con, ip):
     return {"email": r[1], "checked": r[0]} if r else None
 
 
+# ---------------------------------------------------------------- abuse report (1.2)
+# Evidence about one address for its provider. Plain text that the user reads and sends; RavenTrap sends nothing.
+# Attackers choose much of what it quotes, so every quoted value goes through rep_text().
+REPORT_DAYS = 7
+REPORT_PICK = (("exec_sim", 4), ("file", 4), ("exploit", 4), ("cmd", 10), ("tcpip", 3), ("login_ok", 3), ("login_fail", 6), ("canary", 10), ("tarpit", 2))
+# Only completed TCP connections are evidence: the source of a UDP packet or a port scan can be forged.
+REPORT_TCP = ("NOT (kind='canary' AND (a IN ('snmp','ntp','tftp','sip','portscan','161','123','69','5060','None') "
+              "OR b LIKE '{%\"PROTO\"%'))")
+REPORT_MAILTO = 1900                  # longer mailto links are cut or refused by some mail programs
+
+
+def report_url(ip, tail=""):
+    return "/ip/%s/report%s" % (urllib.parse.quote(ip, safe=":"), tail)
+
+
+def report_own(con):
+    return get_meta(con, "report_ip", "") or ""
+
+
+def rep_text(v, n=160):
+    # One quoted value: own addresses and bait hidden, one line, mailboxes shortened, links not clickable.
+    v = trunc(v, 4000) or ""
+    for x in sorted(BAIT, key=len, reverse=True):
+        v = v.replace(x, "[hidden]").replace(urllib.parse.quote(x, safe=""), "[hidden]")
+    v = re.sub(r"[A-Za-z0-9._%+-]{1,64}@(?=[A-Za-z0-9-]{1,63}\.)", "***@", v)
+    v = re.sub(r"(?i)\b(h)tt(ps?://)", r"\1xx\2", v)
+    return clean(v.replace("\t", " "), n)
+
+
+def rep_line(x):
+    k, a, b = x["kind"], x["a"], x["b"]
+    svc = (x["proto"] or "ssh/telnet") if x["src"] == "cowrie" else rep_text(a, 20)
+    if k == "login_ok":
+        what = "login accepted by the decoy, user=%s password=[hidden]" % rep_text(a, 60)
+    elif k == "login_fail":
+        what = "login attempt, user=%s password=[hidden]" % rep_text(a, 60)
+    elif k == "cmd":
+        what = "command: " + rep_text(a)
+    elif k == "exec_sim":
+        what = "tried to run an uploaded program: %s%s" % (rep_text(a, 100), (" sha256=" + b) if b else "")
+    elif k == "file":
+        what = "file placed on the server: %s%s" % (rep_text(a, 120), (" sha256=" + b) if b else "")
+    elif k == "tcpip":
+        what = "tried to use the server as a proxy to " + rep_text(a, 100)
+    elif k == "exploit":
+        what = "exploit attempt %s" % rep_text(a, 60)
+    elif k == "tarpit":
+        svc, what = "ssh", "connection held by the tarpit"
+    elif k == "connect":
+        what = "connection"
+    elif canary_is_login(a, b):
+        what = "login attempt, user=%s password=[hidden]" % rep_text(b.rsplit(" / ", 1)[0], 60)
+    elif VNC_UNKNOWN in (b or ""):
+        what = "login attempt, password=[unknown]"
+    elif (b or "").startswith("relay: "):
+        what = "tried to relay mail: " + rep_text(b[7:])
+    else:
+        what = rep_text(re.sub(r"  \[(?:reply [a-z_]{1,20}|robots|slow)\]", "", b or "")) or "connection"
+    return svc, what
+
+
+def abuse_report(con, ip, lines=30):
+    # The report text, or None when there is nothing in it that proves a connection.
+    tcp = "ip=? AND kind IN ('connect','canary','tarpit','login_ok','login_fail','cmd','file','exec_sim','tcpip','exploit') AND " + REPORT_TCP
+    last = con.execute("SELECT MAX(ts) FROM events WHERE " + tcp, (ip,)).fetchone()[0]
+    if not last:
+        return None
+    since = last - REPORT_DAYS * 86400
+    n = dict(con.execute("SELECT kind, COUNT(*) FROM events WHERE " + tcp + " AND ts>=? GROUP BY kind", (ip, since)).fetchall())
+    first = con.execute("SELECT MIN(ts) FROM events WHERE " + tcp + " AND ts>=?", (ip, since)).fetchone()[0]
+    more = con.execute("SELECT COALESCE(SUM(dropped),0) FROM capped WHERE ip=? AND day>=?", (ip, utc_day(since))).fetchone()[0]
+    pick = []
+    for kind, most in REPORT_PICK + ((() if any(k != "connect" for k in n) else (("connect", 10),))):
+        if n.get(kind):
+            got = con.execute("SELECT e.ts, e.src, e.kind, e.a, e.b, s.proto, COALESCE(e.sport, (SELECT c.sport FROM events c WHERE c.session=e.session "
+                                "AND c.kind='connect' LIMIT 1)) sport FROM (SELECT * FROM events WHERE " + tcp + " AND kind=? AND ts>=? "
+                                "ORDER BY ts DESC LIMIT ?) e LEFT JOIN sessions s ON s.session=e.session ORDER BY e.ts DESC", (ip, kind, since, most * 20)).fetchall()
+            same, keep = {}, []
+            for x in got:                          # a script repeats itself: at most three lines that start alike
+                key = " ".join(rep_line(x))[:36]
+                same[key] = same.get(key, 0) + 1
+                if same[key] <= 3 and len(keep) < most:
+                    keep.append(x)
+            pick += keep
+    utc = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    log_, where = [], ("[%s]" % ip if ":" in ip else ip)
+    for x in pick[:lines]:
+        ts, port = x["ts"], x["sport"]
+        if x["kind"] == "tarpit":                  # logged when it closed: a = seconds, b = source port
+            try:
+                ts -= max(0.0, min(float(x["a"]), MAX_DURATION))
+            except (TypeError, ValueError):
+                pass
+            port = x["b"] if re.fullmatch(r"[0-9]{1,5}", x["b"] or "") else None
+        svc, what = rep_line(x)
+        log_.append((ts, "%s  %s  %s  %s" % (utc(ts), "%s:%s" % (where, port) if port else ip, svc, what)))
+    log_.sort()
+    first = min([first] + [t for t, _l in log_])
+    facts = [(n.get("connect", 0) + n.get("tarpit", 0), "SSH/Telnet connection"), (n.get("login_ok", 0) + n.get("login_fail", 0), "SSH/Telnet login attempt"),
+             (n.get("cmd", 0), "command"), (n.get("file", 0), "file placed on the server"), (n.get("tcpip", 0), "attempt to use it as a proxy"),
+             (n.get("exploit", 0), "exploit attempt"), (n.get("canary", 0) + more, "request or login attempt on other services")]
+    own = report_own(con)
+    # Connections alone are a scan, not an attack: say no more than the lines show.
+    attack = set(n) - {"connect", "canary", "tarpit"} or any(" login attempt, " in l or " tried to relay mail: " in l for _t, l in log_) or con.execute(
+        "SELECT 1 FROM webhits WHERE ip=? AND ts>=? AND level='exploit' LIMIT 1", (ip, since)).fetchone()
+    out = ["Hello,", ""] + (["The address %s in your network attacked my server. It is most likely a" % ip, "compromised machine. Please look into it and inform your customer."]
+                            if attack else ["The address %s in your network scanned my server without permission." % ip, "Please look into it: the machine may be compromised."])
+    out += ["",
+           "Source address: %s" % ip] + (["Target address: %s" % own] if own else [])
+    out += ["First seen:     %s UTC" % utc(first), "Last seen:      %s UTC" % utc(last), "", "In this period (at most %d days):" % REPORT_DAYS]
+    out += ["- %s: %d" % (t, c) for c, t in facts if c]
+    out += ["", "Log lines (a selection, times in UTC, source address:port where known):", ""] + [l for _t, l in log_]
+    out += ["", "The server is a honeypot: it has no real users, so nobody has a reason to log in.",
+            "Every line comes from a completed TCP connection, so the source address is not forged.",
+            "Passwords and some values are hidden, and links are written as hxxp."]
+    a = ab_get(con, ip)
+    if a and a["email"]:                           # their terms ask for this line
+        out.append("The abuse contact was found with the Abusix Abuse Contact DB (abusix.com/contactdb).")
+    out += ["", "Regards", ""]
+    return "\n".join(out)
+
+
+def v_report(ip):
+    con = db()
+    r = con.execute("SELECT last FROM ips WHERE ip=?", (ip,)).fetchone()
+    if not r:
+        return None
+    back = '<p class="links"><a href="/ip/%s">← %s</a></p>' % (esc(urllib.parse.quote(ip, safe=":")), esc(ip))
+    text = abuse_report(con, ip)
+    if not text:
+        return page("Abuse report", back + '<h1>Abuse report</h1><p class=muted>Nothing to report: no completed connection from this address.</p>', "/ips")
+    a = ab_get(con, ip)
+    mail = '<p class=muted>No abuse contact known for this address. Look it up at your regional registry (RIPE, ARIN, APNIC).</p>'
+    if a and a["email"]:
+        href, n = "", 30
+        while True:
+            href = "mailto:%s?%s" % (a["email"], urllib.parse.urlencode({"subject": "Abuse from %s" % ip, "body": abuse_report(con, ip, n).replace("\n", "\r\n")},
+                                                                        quote_via=urllib.parse.quote))
+            if len(href) <= REPORT_MAILTO or n == 1:
+                break
+            n -= 1
+        mail = ('<p>Send to <span class=mono>%s</span> · <a href="%s">Open as e-mail</a> <span class=muted>(with fewer log lines if the report is long: '
+                'paste the copied text for all of them)</span></p>' % (esc(a["email"]), esc(href)))
+    warn = ""
+    if time.time() - r["last"] > 14 * 86400:
+        warn += '<p class=err>Last seen %s. The address may belong to someone else by now.</p>' % esc(ago(r["last"]))
+    e = con.execute("SELECT research FROM enrich WHERE ip=?", (ip,)).fetchone()
+    if e and e[0]:
+        warn += '<p class=err>This is a known research scanner. Its provider will most likely not act on a report.</p>'
+    if tor_get(con, ip):
+        warn += '<p class=err>This is or was a Tor exit node: the attacker is someone else, behind it.</p>'
+    body = ('%s<h1>Abuse report</h1>%s%s<div class="card"><div class="feed-h"><h3>Report</h3><span><button class="btn-s" data-copy-url="%s">Copy</button> '
+            '<a href="%s">Download</a></span></div><pre class="rep">%s</pre></div>'
+            '<p class="muted small">Read it before you send it. Nothing is sent by itself. Your own address is %s: '
+            '<a href="/settings#abuse">change</a>.</p>'
+            % (back, warn, mail, esc(report_url(ip, ".txt")), esc(report_url(ip, ".txt")), esc(text), "included" if report_own(con) else "left out"))
+    return page("Abuse report", body, "/ips")
+
+
+def report_card(flash):
+    return ('<div class="sp-panel" id="abuse"><div class="sp-ph"><h3>Abuse reports</h3></div>%s<form method=post action="/settings/abuse">'
+            '<label class="sp-label" for="rep-ip">Your public address</label>'
+            '<input id="rep-ip" name=ip class="sp-wide" maxlength=100 placeholder="Empty: left out" value="%s">'
+            '<p class="sp-help">Shown as the target in abuse reports. Some providers ask for it, but reports may be passed on to the attacker.</p>'
+            '<div class="sp-foot"><button>Save address</button></div></form></div>' % (flash("abuse"), esc(report_own(db()))))
+
+
+def report_save(f):
+    items = [x for x in re.split(r"[\s,;]+", (f.get("ip") or "").strip()) if x]
+    try:
+        own = [ipaddress.ip_address(x) for x in items]
+    except ValueError:
+        return "Not an IP address."
+    if len(own) > 2 or any(getattr(a, "scope_id", None) for a in own):
+        return "At most two addresses (IPv4 and IPv6)."
+    set_meta(db(), "report_ip", ", ".join(str(a) for a in own))
+    return ""
+
+
 def ab_html(con, ip, a):
     if a is None:
         return '<span class=muted>not looked up yet</span>' if ab_on(con) and nb_on(con) and AB_DAILY else "–"
     if not a["email"]:
         return '<span class=muted>none found</span>'
-    r = con.execute("SELECT first, last, cmds, logins_ok + logins_fail, files FROM ips WHERE ip=?", (ip,)).fetchone()
-    utc = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")     # the mail says UTC, so it is UTC
-    when = ("between %s and %s (UTC)" % (utc(r[0]), utc(r[1]))) if r and r[0] else ""
-    body = ("Hello,\n\nthe address %s attacked my honeypot %s: %s login attempts, %s commands, %s files.\n\n"
-            "The abuse contact was found with the Abusix Abuse Contact DB (abusix.com/contactdb).\n"
-            % (ip, when, r[3] if r else "?", r[2] if r else "?", r[4] if r else "?"))
-    href = "mailto:%s?%s" % (a["email"], urllib.parse.urlencode({"subject": "Abuse from %s" % ip, "body": body}, quote_via=urllib.parse.quote))
-    return '<span class=mono>%s</span> · <a href="%s">Report</a>' % (esc(a["email"]), esc(href))
+    return '<span class=mono>%s</span> · <a href="%s">Report</a>' % (esc(a["email"]), esc(report_url(ip)))
 
 
 def dnslist_lookup(con, label, table, on, daily, dns, recheck, query, test, limit=40, ok_test=("ok",)):
@@ -4686,6 +4892,7 @@ def collector_loop():
             n = store(con, rows)
             store_files(con, parse_export.files)
             store_mails(con, parse_export.mails)
+            store_sports(con, parse_export.sports)
             store_ids(con, parse_export.ids)
             classify_web(con)
             note_sync(con, t0)
@@ -6581,7 +6788,8 @@ def v_ip(ip, qs=None):
         tags += "," + f["flag"]
 
     # Summary
-    links = " · ".join(['<a href="/ip/%s/export.json">Export JSON</a>' % esc(urllib.parse.quote(ip, safe=":")),
+    links = " · ".join(['<a class="btn-a" href="%s">Abuse report</a>' % esc(report_url(ip)),
+                        '<a href="/ip/%s/export.json">Export JSON</a>' % esc(urllib.parse.quote(ip, safe=":")),
                         '<a href="/ip/%s/export.csv" title="Only the raw events: lookups, IDS alerts and sessions are in the JSON export">Export events (CSV)</a>' % esc(urllib.parse.quote(ip, safe=":")),
                         ext("https://www.abuseipdb.com/check/" + ip, "AbuseIPDB"), ext("https://viz.greynoise.io/ip/" + ip, "GreyNoise"),
                         ext("https://www.shodan.io/host/" + ip, "Shodan"), ext("https://www.virustotal.com/gui/ip-address/" + ip, "VirusTotal"),
@@ -6823,7 +7031,7 @@ def export_ip(ip):
     e = con.execute("SELECT * FROM enrich WHERE ip=?", (ip,)).fetchone()
     f = con.execute("SELECT * FROM flags WHERE ip=?", (ip,)).fetchone()
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ") if t else None
-    evs = con.execute("SELECT ts, src, kind, session, a, b FROM events WHERE ip=? ORDER BY ts", (ip,)).fetchall()
+    evs = con.execute("SELECT ts, src, kind, session, a, b, sport FROM events WHERE ip=? ORDER BY ts", (ip,)).fetchall()
     sess = con.execute("SELECT * FROM sessions WHERE ip=? ORDER BY start", (ip,)).fetchall()
     nb = nb_get(con, ip)
     return {
@@ -6833,7 +7041,7 @@ def export_ip(ip):
         "manual_rule": {"rule": f["flag"], "note": f["note"]} if f else None,
         "sessions": [{k: s[k] for k in s.keys() if k not in ("start", "end")} | {"start": iso(s["start"]), "end": iso(s["end"]),
                       "persona": PERSONA.get(s["port"] or 0)} for s in sess],
-        "events": [{"time": iso(x["ts"]), "source": x["src"], "kind": x["kind"], "session": x["session"], "a": x["a"], "b": x["b"]} for x in evs],
+        "events": [{"time": iso(x["ts"]), "source": x["src"], "kind": x["kind"], "session": x["session"], "a": x["a"], "b": x["b"], "source_port": x["sport"]} for x in evs],
         "ids_alerts": [{"day": x["day"], "sid": x["sid"], "severity": x["sev"], "signature": x["sig"], "class": x["cat"], "proto": x["proto"],
                         "port": x["port"], "hits": x["n"], "first": iso(x["first"]), "last": iso(x["last"])}
                        for x in con.execute("SELECT * FROM ids WHERE ip=? ORDER BY first", (ip,))],
@@ -6861,9 +7069,9 @@ def export_csv(data):
     safe = csv_safe
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["time", "ip", "source", "kind", "session", "value", "detail"])
+    w.writerow(["time", "ip", "source", "kind", "session", "value", "detail", "source_port"])
     for x in data["events"]:
-        w.writerow([x["time"], data["ip"], x["source"], x["kind"], safe(x["session"]), safe(x["a"]), safe(x["b"])])
+        w.writerow([x["time"], data["ip"], x["source"], x["kind"], safe(x["session"]), safe(x["a"]), safe(x["b"]), x.get("source_port") or ""])
     return out.getvalue()
 
 
@@ -7345,7 +7553,7 @@ def v_help():
             "(hijacked network) or PBL (a home or end-user range, which is no accusation). SBL, XBL and DROP give the tag spamhaus; "
             "the score does not change. Needs your own DNS resolver, since Spamhaus refuses public ones."),
         row("Abuse contact", "Where to report the address: the abuse e-mail of its network, from the free Abusix Abuse Contact DB "
-            "(over DNS). Report opens an e-mail with the facts filled in and the reference to Abusix their terms ask for."),
+            "(over DNS). Report opens the abuse report: the evidence as text to copy, download or open as an e-mail, with the reference to Abusix their terms ask for."),
         row("DroneBL", "Whether DroneBL (a free DNS list, no key) has the IPv4 address as a drone, botnet member, open proxy, brute "
             "forcer or compromised router, and which. Tagged dronebl; it does not change the score. Each address again after a week. "
             "Campaigns, DroneBL counts the attackers per class."),
@@ -8571,8 +8779,8 @@ SETTINGS_OK = {"1": ("", "Settings saved."), "appearance": ("appearance", "Appea
                "moff": ("metrics", "Metrics are off."), "mtok": ("metrics", "New metrics token. Update it in Prometheus."),
                "byeon": ("honeypot", "Logout message is on."), "byeoff": ("honeypot", "Logout message is off."),
                "idson": ("honeypot", "Suricata is starting. Loading the rules takes about a minute."), "idsoff": ("honeypot", "Suricata is off."),
-               "fwon": ("firewall", "Saved. Point your router's syslog at RavenTrap."), "fwoff": ("firewall", "Saved. The firewall log is off; what was collected stays.")}
-SETTINGS_ANCHORS = {"appearance", "views", "notifications", "honeypot", "virustotal", "malwarebazaar", "greynoise", "httpbl", "netblock", "dronebl", "spamhaus", "tor", "firewall", "metrics", "about"}
+               "abuse": ("abuse", "Saved."), "fwon": ("firewall", "Saved. Point your router's syslog at RavenTrap."), "fwoff": ("firewall", "Saved. The firewall log is off; what was collected stays.")}
+SETTINGS_ANCHORS = {"appearance", "views", "notifications", "honeypot", "virustotal", "malwarebazaar", "greynoise", "httpbl", "netblock", "dronebl", "spamhaus", "tor", "abuse", "firewall", "metrics", "about"}
 # Settings-only wording for shared lists (the keys and the labels on other pages stay as they are).
 CARD_LABELS = {"hero": "Summary banner"}
 COL_LABELS = {"cc": "Country code", "sessions": "Sessions", "cmds": "Commands"}
@@ -8611,7 +8819,7 @@ def v_settings(ok="", err="", at=""):
         top += '<p class="sp-err" role="alert">%s</p>' % esc(err)
     elif err:
         # The error itself stands at its form further down; up here only where to find it.
-        names = {"virustotal": "VirusTotal", "malwarebazaar": "MalwareBazaar", "greynoise": "GreyNoise", "httpbl": "Project Honey Pot", "netblock": "Netblocks", "dronebl": "DroneBL", "spamhaus": "Spamhaus", "tor": "Tor exit nodes", "firewall": "Firewall log", "honeypot": "Logout message",
+        names = {"virustotal": "VirusTotal", "malwarebazaar": "MalwareBazaar", "greynoise": "GreyNoise", "httpbl": "Project Honey Pot", "netblock": "Netblocks", "dronebl": "DroneBL", "spamhaus": "Spamhaus", "tor": "Tor exit nodes", "abuse": "Abuse reports", "firewall": "Firewall log", "honeypot": "Logout message",
                  "notifications": "Notifications"}
         top += '<p class="sp-err">Not saved. <a href="#err-%s">See %s</a>.</p>' % (at, esc(names.get(at, at)))
 
@@ -8692,7 +8900,7 @@ def v_settings(ok="", err="", at=""):
            "" if NTFY_URL else " disabled")))
 
     honeypot = section("honeypot", flash("honeypot") + honeypot_card() + ids_card())
-    lookups = section("lookups", lookups_card(flash, at, err))
+    lookups = section("lookups", lookups_card(flash, at, err) + report_card(flash))
     firewall = section("firewall", fw_card(flash))
     metrics = section("metrics", flash("metrics") + metrics_card())
     about = section("about", (
@@ -9487,6 +9695,8 @@ CSS += (".sbar{display:flex;gap:2px;height:8px;margin:12px 0 4px}.sbar i{display
         ".nw{white-space:nowrap}.ft{margin-top:3px}.ioc-more summary{cursor:pointer;color:var(--accent);font-family:system-ui,sans-serif}"
         ".nav-n{margin-left:6px;padding:0 6px;border-radius:9px;font-size:11px;background:var(--accent2);color:var(--accent);font-variant-numeric:tabular-nums}"
         "nav a.on .nav-n{background:var(--panel)}.wrap{overflow-wrap:anywhere}"
+        ".rep{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;margin:8px 0 0}"
+        ".btn-a{display:inline-block;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)}"
         ".fw-sample{white-space:pre-wrap;overflow-wrap:anywhere;max-height:16em;overflow:auto;font-size:12px}"
         ".newhead{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}.newhead h1{margin-bottom:2px}.newhead p{margin:0 0 14px}"
         ".newact{display:flex;gap:8px;align-items:center}.newact form{margin:0}"
@@ -9851,6 +10061,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(data, indent=1, ensure_ascii=False), "application/json; charset=utf-8",
                                  headers={"Content-Disposition": 'attachment; filename="%s"' % fn})
             return self.send(200, export_csv(data), "text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="%s"' % fn})
+        m = re.fullmatch(r"/ip/([0-9A-Fa-f:.%]{3,90})/report(\.txt)?", path)
+        if m:
+            try:
+                xip = str(ipaddress.ip_address(urllib.parse.unquote(m.group(1))))
+            except ValueError:
+                return self.send(400, "Bad IP", "text/plain")
+            out = abuse_report(db(), xip) if m.group(2) else v_report(xip)
+            if not out:
+                return self.send(404, "Not found", "text/plain")
+            if m.group(2):
+                return self.send(200, out, "text/plain; charset=utf-8",
+                                 headers={"Content-Disposition": 'attachment; filename="abuse-report-%s.txt"' % xip.replace(":", "_")})
+            return self.send(200, out)
         m = re.fullmatch(r"/ip/([0-9A-Fa-f:.%]{3,90})", path)
         if m:
             out = v_ip(urllib.parse.unquote(m.group(1)), qs)
@@ -9977,6 +10200,9 @@ class Handler(BaseHTTPRequestHandler):
                     st["overview"] = view
                     con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('settings',?)", (json.dumps(st),))
             return self.redirect("/")
+        if path == "/settings/abuse":
+            e = report_save(self.form())
+            return self.send(400, v_settings(at="abuse", err=e)) if e else self.redirect(settings_url("abuse"))
         if path == "/settings/firewall":
             f = self.form()
             e = fw_save(f)
@@ -10464,6 +10690,7 @@ def ingest_once():
     n = store(con, rows)
     store_files(con, parse_export.files)
     store_mails(con, parse_export.mails)
+    store_sports(con, parse_export.sports)
     store_ids(con, parse_export.ids)
     while classify_web(con, budget=60.0):
         pass

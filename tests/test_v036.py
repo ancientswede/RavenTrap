@@ -95,13 +95,13 @@ class Health(Base):
         app.set_meta(self.con, "last_success", now)
         app.set_meta(self.con, "health_limits", json.dumps({"day": time.strftime("%Y-%m-%d", time.gmtime()), "lim": {"traps": 7200}}))
         with self.con:
-            self.con.execute("INSERT INTO events VALUES('t1',?,?,'traps','canary',NULL,'smtp','x')", (now - 49 * 3600, IP))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('t1',?,?,'traps','canary',NULL,'smtp','x')", (now - 49 * 3600, IP))
         self.assertIn("traps", app.health_check(self.con, now))
 
     def test_hits_over_cap_are_activity(self):
         now = time.time()
         with self.con:
-            self.con.execute("INSERT INTO events VALUES('c1',?,?,'canary','canary',NULL,'vnc','x')", (now - 5 * 3600, IP))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('c1',?,?,'canary','canary',NULL,'vnc','x')", (now - 5 * 3600, IP))
             self.con.execute("INSERT INTO capped(ip, svc, day, kept, dropped, upto, src) VALUES(?,?,?,?,?,?,?)",
                              (IP, "vnc", app.utc_day(now), 2000, 50, now - 60, "canary"))
         self.assertGreater(app.health_sources(self.con, now)["canary"], now - 120)
@@ -198,7 +198,7 @@ class Pages(Base):
                                  "VALUES(?,?,?,?,'ssh',1,0,1,0,0,0)", [("old%d" % i, IP, start + i, start + i + 1) for i in range(5001)])
             self.con.execute("INSERT INTO sessions(session, ip, start, end, proto, duration, logins_ok, logins_fail, cmds, files, tcpip) "
                              "VALUES('new',?,?,?,'ssh',5,1,0,1,0,0)", (IP, NOW, NOW + 5))
-            self.con.execute("INSERT INTO events VALUES('cmdnew',?,?,'cowrie','cmd','new','id',NULL)", (NOW + 1, IP))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('cmdnew',?,?,'cowrie','cmd','new','id',NULL)", (NOW + 1, IP))
         html = app.ip_timeline(self.con, IP)
         self.assertIn("Commands", html, "the newest session, the only one with commands, is on the timeline")
 
@@ -208,7 +208,7 @@ class Pages(Base):
             self.con.execute("INSERT INTO ips(ip, first, last) VALUES(?,?,?)", (IP, start, NOW))
             self.con.execute("INSERT INTO sessions(session, ip, start, end, proto, duration, logins_ok, cmds) VALUES('long',?,?,?,'ssh',?,1,1)",
                              (IP, start, start + 4 * 86400, 4 * 86400.0))
-            self.con.execute("INSERT INTO events VALUES('late',?,?,'cowrie','cmd','long','id',NULL)", (start + 4 * 86400 - 10, IP))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('late',?,?,'cowrie','cmd','long','id',NULL)", (start + 4 * 86400 - 10, IP))
         rows = app.eng_sessions(self.con, start - 1, start + 1)
         self.assertEqual(rows[0]["kind"], "cmds")
         self.assertEqual(app.eng_summary([{"ip": "a", "new": False, "human": False, "kind": "left", "dur": 10.0, "cmds": 0},

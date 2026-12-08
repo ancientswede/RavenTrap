@@ -14,7 +14,7 @@
   - whether it came through a Tor exit node (the Tor Project's daily exit list): tagged `tor`, never counted as coming back and left off the blocklist unless you choose otherwise
   - whether [DroneBL](https://dronebl.org) lists it as a drone, botnet member, open proxy, brute forcer or compromised router (free, no key; tagged `dronebl`, the score is not changed)
   - whether [Spamhaus](https://www.spamhaus.org) ZEN lists it as a spam source, an exploited or infected machine, a hijacked network or a home range (needs your own DNS resolver, see [Own DNS resolver](integrations.md#own-dns-resolver-optional); tagged `spamhaus`, the score is not changed)
-  - where to report it: the abuse e-mail of its network from the free [Abusix Abuse Contact DB](https://abusix.com/contactdb), with a **Report** link that opens a ready e-mail
+  - where to report it: the abuse e-mail of its network from the free [Abusix Abuse Contact DB](https://abusix.com/contactdb), and an **Abuse report** with the evidence: times in UTC, source ports and a selection of log lines, with passwords and bait hidden. Copy it, download it or open it as an e-mail; nothing is sent by itself
   - its netblock: the announced network block it comes from, the AS and owner behind it, registry and allocation date ([Team Cymru](https://www.team-cymru.com/ip-asn-mapping), no key), how many attackers came from the same block, and a list of the busiest blocks on Campaigns
   - every password they tried
   - every session as a terminal log, plus a **replay** that plays the session back exactly as they saw it

@@ -258,7 +258,7 @@ class Pages(Base):
         ips = ["203.0.113.%d" % i for i in range(1, 6)]
         with self.con:
             for i, ip in enumerate(ips):
-                self.con.execute("INSERT INTO events VALUES(?, ?, ?, 'canary', 'canary', NULL, 'test', NULL)", ("t111-%d" % i, now, ip))
+                self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES(?, ?, ?, 'canary', 'canary', NULL, 'test', NULL)", ("t111-%d" % i, now, ip))
                 app.recompute_ip(self.con, ip)
         buf = self.buffer(*[(UNIFI_DROP.replace("203.0.113.7", ip), now) for ip in ips])
         with mock.patch.object(app, "FW_TAG_BATCH", 2):

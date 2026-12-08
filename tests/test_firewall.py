@@ -136,7 +136,7 @@ class Store(unittest.TestCase):
 
     def test_known_attacker_gets_the_tag(self):
         with self.con:
-            self.con.execute("INSERT INTO events VALUES('fwt1',?, '203.0.113.7','cowrie','connect','fws1',NULL,NULL)", (time.time() - 60,))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('fwt1',?, '203.0.113.7','cowrie','connect','fws1',NULL,NULL)", (time.time() - 60,))
             self.con.execute("INSERT INTO sessions(session, ip, start, end, proto, port) VALUES('fws1','203.0.113.7',?,?,'ssh',22)",
                              (time.time() - 60, time.time() - 50))
             app.recompute_ip(self.con, "203.0.113.7")
@@ -151,7 +151,7 @@ class Store(unittest.TestCase):
 
     def test_pages_and_export(self):
         with self.con:
-            self.con.execute("INSERT INTO events VALUES('fwt2',?, '203.0.113.7','cowrie','connect','fws2',NULL,NULL)", (time.time() - 60,))
+            self.con.execute("INSERT INTO events(h,ts,ip,src,kind,session,a,b) VALUES('fwt2',?, '203.0.113.7','cowrie','connect','fws2',NULL,NULL)", (time.time() - 60,))
             self.con.execute("INSERT INTO sessions(session, ip, start, end, proto, port, duration, logins_ok, logins_fail, cmds, files, tcpip, exploits) "
                              "VALUES('fws2','203.0.113.7',?,?,'ssh',22,10,0,1,0,0,0,0)",
                              (time.time() - 60, time.time() - 50))

@@ -400,7 +400,7 @@ class Report(Mem):
         t = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc).timestamp()
         app.store(self.con, [("r|1", t, "45.10.20.90", "cowrie", "cmd", "s-r", "id", None)])
         with mock.patch.object(app, "TZ", ZoneInfo("Europe/Stockholm")):
-            html = app.ab_html(self.con, "45.10.20.90", {"email": "abuse@example.net"})
+            html = app.abuse_report(self.con, "45.10.20.90")
         self.assertIn("2026-10-20 12:00", urllib.parse.unquote(html))
         self.assertNotIn("2026-10-20 14:00", urllib.parse.unquote(html))
 

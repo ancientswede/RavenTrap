@@ -69,8 +69,8 @@ class Lookups(Mem):
         a = app.ab_get(self.con, PUB)
         self.assertEqual(a["email"], "abuse@example.net")
         html = app.ab_html(self.con, PUB, a)
-        self.assertIn("mailto:abuse@example.net?", html)
-        self.assertIn("Abusix", urllib.parse.unquote(html))
+        self.assertIn("abuse@example.net", html)
+        self.assertIn('href="/ip/%s/report"' % PUB, html)         # 1.2: the report page has the e-mail link
         self.assertIn("none found", app.ab_html(self.con, PUB2, app.ab_get(self.con, PUB2)))
         # an odd TXT answer cannot inject anything into the link
         with mock.patch.object(app, "dns_ask", lambda *a, **k: ['x" onmouseover="alert(1) abuse@evil.example<script>']):
