@@ -252,6 +252,10 @@ for i, (ago_days, ident, kind, label, per_day) in enumerate(WEB_IDENTITIES):
             ev(ts, ip, "canary", "canary", None, R.choice(["http", "https"]), "GET %s (404)  · Mozilla/5.0" % R.choice(WEB_PATHS))
 
 app.store(con, rows)
+# Source ports (1.2): the client's ephemeral port on connection lines, as Cowrie and OpenCanary log it. The abuse report
+# quotes them next to the address.
+RP = random.Random(121)
+app.store_sports(con, [(RP.randint(32768, 60999), r[0]) for r in rows if r[4] in ("connect", "canary")])
 app.apply_honeypot_meta(con, {"identities": app.parse_identities(web_lines)})
 # 13. Suricata IDS (0.43): made-up alerts from ET Open style rules, on some attackers and a few addresses only Suricata saw
 IDS_RULES = [(2025883, 1, "ET EXPLOIT MVPower DVR Shell UCE", "Attempted Administrator Privilege Gain", 80, 0.10),
@@ -435,6 +439,8 @@ def link(m):
             target = "ips.html"
     elif re.fullmatch(r"/ip/[0-9a-fA-F.:]+", path):
         target = "ip/%s.html" % path[4:]
+    elif re.fullmatch(r"/ip/[0-9a-fA-F.:]+/report(\.txt)?", path):
+        target = "ip/%s-report.%s" % (path[4:].split("/")[0], "txt" if path.endswith(".txt") else "html")
     elif path.startswith("/replay/"):
         target = "replay/%s.html" % path[8:]
     elif re.fullmatch(r"/campaign/(script|hassh|file)/[0-9a-f]+", path) or re.fullmatch(r"/campaign/ids/[0-9]+", path):
@@ -462,7 +468,7 @@ BANNER = ('<div class="demo-banner">Demo with made-up data &middot; RavenTrap tu
 
 def fix(html):
     html = re.sub(r"""<a href="/search"[^>]*>Search</a>""", "", html)          # needs a server
-    html = re.sub(r"""(href|src|action|data-src)=(["'])(.*?)\2""", link, html)
+    html = re.sub(r"""(href|src|action|data-src|data-copy-url)=(["'])(.*?)\2""", link, html)
     html = html.replace("<body>", "<body>" + BANNER, 1).replace("<body class=login>", "<body class=login>" + BANNER, 1)
     html = re.sub(r"<a class='hdr-link' href=[^>]*>Account</a>", "", html)
     html = re.sub(r"<form method=post action='[^']*'><button class=link>Log out</button></form>", "", html)
@@ -499,6 +505,14 @@ for (net,) in con.execute("SELECT DISTINCT prefix FROM netblock WHERE prefix IS 
     save("ips-net-%s.html" % net_file(net), fix(app.v_ips({"days": "all", "net": net})))
 for (ip,) in con.execute("SELECT ip FROM ips"):
     save("ip/%s.html" % ip, fix(app.v_ip(ip)))
+    # The abuse report (1.2): the page, and the text its Copy button reads and Download saves.
+    rep = app.v_report(ip)
+    if rep:
+        save("ip/%s-report.html" % ip, fix(rep).replace('-report.txt">Download</a>', '-report.txt" download="abuse-report-%s.txt">Download</a>'
+                                                       % ip.replace(":", "_")))
+    txt = app.abuse_report(con, ip)
+    if txt:
+        save("ip/%s-report.txt" % ip, txt)
 save("campaigns.html", fix(app.v_campaigns()))
 for kind, sql in (("script", "SELECT DISTINCT cmdhash FROM sessions WHERE cmdhash IS NOT NULL"),
                   ("hassh", "SELECT DISTINCT hassh FROM sessions WHERE hassh IS NOT NULL"),
