@@ -6,8 +6,14 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.2.0"
+HUGINN_VERSION = "1.2.1"
 CHANGELOG = [
+    ('1.2.1', '2026-12-12',
+     'Two small fixes found in the log after a few days of 1.2.0.\n'
+     '- Netblocks: a name the DNS server does not answer in time is tried again in an hour, and the other addresses go on. '
+     'The lookup pauses only when three names in a row get no answer, and then for 15 minutes, not an hour\n'
+     '- A client that hangs up before the answer (for example a health check that gives up during the nightly backup) no '
+     'longer writes an error and a traceback to the log'),
     ('1.2.0', '2026-12-08',
      'Abuse report: evidence about one attacker, ready to send to its provider.\n'
      '- Abuse report on every attacker page: what the address did in its last active week, in UTC, with the source ports and a '
@@ -873,6 +879,7 @@ def set_meta(con, k, v):
 
 
 _local = threading.local()
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 def db():
@@ -3125,6 +3132,7 @@ def tor_refresh(con, force=False):
 
 # ---------------------------------------------------------------- netblocks (Team Cymru, 0.47)
 NB_RECHECK = 30 * 86400          # blocks and owners change rarely
+NB_SILENT = 3                    # names in a row without an answer before the whole lookup pauses
 NB_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -3229,7 +3237,7 @@ def nb_lookup(con, limit=50):
     ips = [r[0] for r in con.execute(
         "SELECT i.ip FROM ips i LEFT JOIN netblock n USING(ip) WHERE n.ip IS NULL OR n.checked<? "
         "ORDER BY (n.ip IS NULL) DESC, i.last DESC LIMIT ?", (now - NB_RECHECK, min(limit, left)))]
-    done = 0
+    done = silent = 0
     try:
         server = nb_server(nb_dns(con))
         for ip in ips:
@@ -3238,7 +3246,22 @@ def nb_lookup(con, limit=50):
                     con.execute("INSERT OR REPLACE INTO netblock(ip, checked) VALUES(?,?)", (ip, time.time()))
                 continue
             day_spend(con, "nb_day")
-            n = nb_parse(ip, dns_ask(server, nb_qname(ip), 16)) or {}
+            try:
+                txts = dns_ask(server, nb_qname(ip), 16)
+            except OSError as e:
+                # One name the resolver did not answer in time: try it again in an hour and go on with the others. Only
+                # NB_SILENT names in a row mean the resolver itself is gone, and pause the whole lookup.
+                if not dns_transient(e):
+                    raise
+                silent += 1
+                if silent >= NB_SILENT:
+                    raise
+                with con:
+                    con.execute("INSERT INTO netblock(ip, checked) VALUES(?,?) ON CONFLICT(ip) DO UPDATE SET checked=excluded.checked",
+                                (ip, time.time() - NB_RECHECK + 3600))      # an older answer stays until the new one
+                continue
+            silent = 0
+            n = nb_parse(ip, txts) or {}
             with con:
                 con.execute("INSERT OR REPLACE INTO netblock VALUES(?,?,?,?,?,?,?)", (ip, time.time(), n.get("prefix"), n.get("asn"),
                             n.get("cc"), n.get("registry"), n.get("allocated")))
@@ -3261,7 +3284,7 @@ def nb_lookup(con, limit=50):
                 con.execute("INSERT OR REPLACE INTO asname VALUES(?,?,?)", (asn, time.time(), name))
             time.sleep(0.1)
     except Exception as e:
-        set_meta(con, "nb_wait_until", time.time() + 3600)
+        set_meta(con, "nb_wait_until", time.time() + (DNS_TRANSIENT if dns_transient(e) else 3600))
         set_meta(con, "nb_error", "%s %s" % (fmt_ts(time.time()), str(e)[:120]))
         return done
     set_meta(con, "nb_error", "")
@@ -10189,14 +10212,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or len(lengths) > 1 or (not self._body_read and lengths and lengths[0].strip() != "0"):
             self.close_connection = True
 
+    def send_500(self, method, e):
+        # A client that hung up (a health check that gave up during the nightly backup, a closed tab) is not an error of
+        # ours, and there is nobody left to answer.
+        self.close_connection = True
+        if isinstance(e, CLIENT_GONE):
+            return
+        log("error", "http_error", repr(e), method=method, path=log_path(self.path))
+        try:
+            self.send(500, "Internal error", "text/plain")
+        except CLIENT_GONE:
+            pass
+
     def do_GET(self):
         self._body_read = False
         try:
             self.route_get()
         except Exception as e:
-            log("error", "http_error", repr(e), method="GET", path=log_path(self.path))
-            self.close_connection = True
-            self.send(500, "Internal error", "text/plain")
+            self.send_500("GET", e)
         finally:
             self.finish_body()
 
@@ -10205,11 +10238,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.route_post()
         except BadBody:
-            self.send(413, "The form was too large or had no valid length. Nothing was changed.", "text/plain")
+            try:
+                self.send(413, "The form was too large or had no valid length. Nothing was changed.", "text/plain")
+            except CLIENT_GONE:
+                self.close_connection = True
         except Exception as e:
-            log("error", "http_error", repr(e), method="POST", path=log_path(self.path))
-            self.close_connection = True
-            self.send(500, "Internal error", "text/plain")
+            self.send_500("POST", e)
         finally:
             self.finish_body()
 
