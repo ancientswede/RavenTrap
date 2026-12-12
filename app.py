@@ -9,11 +9,14 @@
 HUGINN_VERSION = "1.2.1"
 CHANGELOG = [
     ('1.2.1', '2026-12-12',
-     'Two small fixes found in the log after a few days of 1.2.0.\n'
+     'Three fixes found after a few days of 1.2.0.\n'
      '- Netblocks: a name the DNS server does not answer in time is tried again in an hour, and the other addresses go on. '
      'The lookup pauses only when three names in a row get no answer, and then for 15 minutes, not an hour\n'
      '- A client that hangs up before the answer (for example a health check that gives up during the nightly backup) no '
-     'longer writes an error and a traceback to the log'),
+     'longer writes an error and a traceback to the log\n'
+     '- update-huginn.sh makes its database copy on the program\'s own disk, not in /tmp. Where /tmp is in memory '
+     '(Debian 13), a large database there could make the system kill RavenTrap during the update. It checks for free '
+     'disk first and cleans up after an update that was stopped half-way'),
     ('1.2.0', '2026-12-08',
      'Abuse report: evidence about one attacker, ready to send to its provider.\n'
      '- Abuse report on every attacker page: what the address did in its last active week, in UTC, with the source ports and a '

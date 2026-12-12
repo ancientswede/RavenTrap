@@ -105,7 +105,9 @@ restore_db() {  # restore_db BACKUPDIR: put that backup's database copy back (th
   # check it and swap it in (it keeps the current database next to it as huginn.db.before-restore-...).
   # The folder stays root's (0711: the user can open a file it knows the name of, not list or change anything), so
   # nothing can be swapped in before the hand-over; chown -h never follows a link.
-  t=$(mktemp -d) && chmod 711 "$t" && cp "$f" "$t/copy.db" && chown -h "$owner" "$t/copy.db" && chmod 600 "$t/copy.db" \
+  # On the program's own disk, not /tmp: /tmp is often in memory (tmpfs), and a large database there can make the
+  # system kill RavenTrap for lack of memory.
+  t=$(mktemp -d -p "$DIR" .restore-XXXXXX) && chmod 711 "$t" && cp "$f" "$t/copy.db" && chown -h "$owner" "$t/copy.db" && chmod 600 "$t/copy.db" \
     || { rm -rf "$t"; return 1; }
   systemd-run --quiet --wait --pipe --collect --uid="$owner" --gid="$(id -gn "$owner")" -p EnvironmentFile=-"$DIR/.env" -p UMask=0027 \
     /usr/bin/python3 "$DIR/app.py" restore-db "$t/copy.db"
@@ -159,6 +161,13 @@ a,b=[vkey(v) for v in sys.argv[1:]]; sys.exit(0 if b < a else 1)" "$OLD" "$NEW";
 fi
 python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$HERE/app.py" || die "The new app.py does not parse — nothing was changed."
 
+rm -rf -- "$DIR"/.backup-?????? "$DIR"/.restore-??????   # left behind by an update that was stopped half-way
+if [ -f "$DB" ]; then
+  need=$(( $(stat -c %s "$DB") * 3 / 2 / 1024 ))          # the plain copy, and the compressed one next to it
+  free=$(df -Pk "$DIR" | awk 'NR==2 {print $4}')
+  [ "$free" -ge "$need" ] || die "Not enough free disk in $DIR for a copy of the database ($((need / 1024)) MB needed) — nothing was changed."
+fi
+
 say "Backup of $OLD"
 B="$BK/$OLD-$(date +%Y%m%d-%H%M%S)"
 install -d -m 700 "$BK" "$B"
@@ -169,7 +178,9 @@ if [ -f "$DB" ]; then
   # As the database's owner: root must not open files in a folder the service user controls. The copy is streamed out,
   # compressed like RavenTrap's own daily copies, so app.py restore-db reads it.
   OWNER=$(stat -c %U "$BASE/data")
-  T=$(mktemp -d)
+  # On the program's own disk, not /tmp, which is often in memory (tmpfs): a full copy of a large database there,
+  # next to the running service, can make the system kill RavenTrap for lack of memory.
+  T=$(mktemp -d -p "$DIR" .backup-XXXXXX)
   chown "$OWNER" "$T"
   runuser -u "$OWNER" -- python3 -I - "$DB" "$T/huginn.db" <<'PY'
 import sqlite3, sys

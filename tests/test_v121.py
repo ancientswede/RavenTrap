@@ -120,5 +120,16 @@ class ClientGone(unittest.TestCase):
         self.assertTrue(h.close_connection)
 
 
+class UpdateTemp(unittest.TestCase):
+    # A full copy of the database in /tmp (tmpfs on Debian 13) next to the running service ran a 1 GB container out of memory.
+    def test_update_copies_on_disk(self):
+        import os, re
+        sh = open(os.path.join(os.path.dirname(app.__file__), "update-huginn.sh")).read()
+        self.assertEqual(re.findall(r"mktemp -d\)", sh), [])
+        self.assertEqual(len(re.findall(r'mktemp -d -p "\$DIR" \.(backup|restore)-XXXXXX', sh)), 2)
+        self.assertIn('rm -rf -- "$DIR"/.backup-?????? "$DIR"/.restore-??????', sh)
+        self.assertLess(sh.index("Not enough free disk"), sh.index('say "Backup of $OLD"'))
+
+
 if __name__ == "__main__":
     unittest.main()
