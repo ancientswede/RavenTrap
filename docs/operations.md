@@ -47,6 +47,23 @@ Add your `HUGINN_BASE` if you changed it. In Docker: `docker compose stop huginn
 
 The restore checks the copy before it touches anything, and keeps the database you had next to it as `huginn.db.before-restore-...`. Events after the copy are lost, except those still in the honeypot's export: they come back at the next sync.
 
+### On a new machine
+
+Tried out with a real backup. You need a copy of `/opt/huginn/data`, `/opt/huginn/.env`, `/opt/huginn/.ssh` and `bait.json` if you have one. The program itself comes from the repository, in the same version or a newer one:
+
+```bash
+useradd --system --home-dir /opt/huginn --shell /usr/sbin/nologin huginn
+mkdir -p /opt/huginn && cp -r app.py static /opt/huginn/ && cp systemd/huginn.service /etc/systemd/system/     # from the repository
+# now put data/, .env, .ssh/ and bait.json back in /opt/huginn
+chown -R huginn:huginn /opt/huginn/data /opt/huginn/.ssh && chmod 750 /opt/huginn/data && chmod 700 /opt/huginn/.ssh
+systemctl daemon-reload && systemctl enable --now huginn
+```
+
+- The `chown` matters: a backup made as root often brings the database back as root's, and then RavenTrap cannot start ("unable to open database file" or "attempt to write a readonly database").
+- New address? Add it to `HUGINN_ALLOWED_HOSTS` in `.env`, or every page answers "Unknown host".
+- Stop the old RavenTrap first if it still runs. Two at once both send your alerts.
+- Copying the whole `data` folder also copies the three daily copies in `data/backups`. Leave that folder out if you already keep several days of backups elsewhere.
+
 ## Logs and disk space
 
 The honeypot only needs a short history; RavenTrap keeps the long one.
@@ -65,6 +82,14 @@ The honeypot only needs a short history; RavenTrap keeps the long one.
 `hp-logclean -n` shows what it would do. RavenTrap syncs every two minutes, so it has everything long before the honeypot deletes it.
 
 **In RavenTrap**, everything lives in one SQLite database (`/opt/huginn/data/huginn.db`): events, sessions, credentials, files, enrichment. Session recordings are copied over in the background and kept compressed in `/opt/huginn/data/tty`, so replays keep working after the honeypot has deleted its copy. History older than `HUGINN_RETENTION_DAYS` (180 by default) is deleted; set it to `0` to keep everything. The Account page shows the database size, the recordings and the free disk space. How fast it grows depends on your traffic and retention; repeated decoy tries above `HUGINN_DECOY_CAP` are counted, not stored. Account also shows how fast the data folder grows and when the disk would be full.
+
+The connect and disconnect lines of sessions older than 35 days are kept in the session itself instead of as two lines of their own. Nothing is lost: exports and abuse reports show them as before. The freed space is used again, so the file does not get smaller by itself. To give it back to the disk (needs free space of about twice the database):
+
+```bash
+systemctl stop huginn
+runuser -u huginn -- python3 /opt/huginn/app.py compact
+systemctl start huginn
+```
 
 `update-huginn.sh` keeps the last three versions of the code but only one database copy (the newest), so updates do not eat the disk as the database grows.
 
@@ -101,6 +126,7 @@ cd demo && python3 -m http.server 8000   # then open http://127.0.0.1:8000/
 app.py serve                 # run the web UI and the collector (what systemd runs)
 app.py set-password          # set or reset the login password (logs out every session)
 app.py ingest-once           # one sync, for testing (needs the .env settings, see below)
+app.py compact               # give free space inside the database back to the disk (stop the service first)
 app.py import FILE...        # import full cowrie.json* / opencanary.log* files, also gzipped (needs the .env settings)
 
 ./update-huginn.sh [--rollback]          # update / go back (RavenTrap machine)

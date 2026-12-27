@@ -6,8 +6,16 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.2.1"
+HUGINN_VERSION = "1.3.0"
 CHANGELOG = [
+    ('1.3.0', '2026-12-27',
+     'A database that grows much slower.\n'
+     '- The connect and disconnect lines of Cowrie sessions older than 35 days are kept in the session itself. Nothing is '
+     'lost: exports and abuse reports still show every line, and a line that would not come back exactly the same is left alone\n'
+     '- New command: app.py compact gives the freed space back to the disk (stop RavenTrap first). Without it the space is '
+     'reused, so the file stops growing for a while instead of getting smaller\n'
+     '- Account shows how much free space there is inside the database\n'
+     '- Guide: how to restore RavenTrap on a new machine, tried out with a real backup (docs/operations.md)'),
     ('1.2.1', '2026-12-12',
      'Three fixes found after a few days of 1.2.0.\n'
      '- Netblocks: a name the DNS server does not answer in time is tried again in an hour, and the other addresses go on. '
@@ -733,6 +741,12 @@ def research_flag(rdns, org, isp, hostnames, rdns_ok=None):
     return 1 if RESEARCH_RE.search(" ".join(str(v) for v in (org, isp) if v)) else 0
 
 SCHEMA = """
+-- Every event, also the ones folded into their session (fold_sessions). For whatever shows or counts single lines older than
+-- FOLD_DAYS; everything else reads the events table. Must give back exactly what was stored: fold_sessions checks for it.
+CREATE VIEW IF NOT EXISTS events_all AS
+  SELECT ts, ip, src, kind, session, a, b, sport FROM events
+  UNION ALL SELECT start, ip, 'cowrie', 'connect', session, proto, CAST(port AS TEXT), sport FROM sessions WHERE folded=1
+  UNION ALL SELECT end, ip, 'cowrie', 'closed', session, CAST(duration AS TEXT), NULL, NULL FROM sessions WHERE folded=1;
 CREATE TABLE IF NOT EXISTS events(h TEXT PRIMARY KEY, ts REAL, ip TEXT, src TEXT, kind TEXT, session TEXT, a TEXT, b TEXT, sport INTEGER);
 CREATE INDEX IF NOT EXISTS ev_ip ON events(ip, ts);
 CREATE INDEX IF NOT EXISTS ev_sess ON events(session);
@@ -740,7 +754,7 @@ CREATE INDEX IF NOT EXISTS ev_kind ON events(kind, ts);
 CREATE TABLE IF NOT EXISTS capped(ip TEXT, svc TEXT, day TEXT, kept INTEGER, dropped INTEGER, upto REAL, PRIMARY KEY(ip, svc, day));
 CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, ip TEXT, start REAL, end REAL, proto TEXT, port INTEGER,
   version TEXT, hassh TEXT, duration REAL, logins_ok INTEGER, logins_fail INTEGER, cmds INTEGER, files INTEGER,
-  tcpip INTEGER, exploits INTEGER, cmdhash TEXT);
+  tcpip INTEGER, exploits INTEGER, cmdhash TEXT, folded INTEGER, sport INTEGER);
 CREATE INDEX IF NOT EXISTS se_ip ON sessions(ip, start);
 CREATE INDEX IF NOT EXISTS se_start ON sessions(start);
 CREATE INDEX IF NOT EXISTS se_hassh ON sessions(hassh);
@@ -827,6 +841,9 @@ def init_db():
         con.execute("ALTER TABLE sessions ADD COLUMN tty TEXT")
     if "termsize" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN termsize TEXT")
+    if "folded" not in cols:                                               # 1.3: see fold_sessions
+        con.execute("ALTER TABLE sessions ADD COLUMN folded INTEGER")
+        con.execute("ALTER TABLE sessions ADD COLUMN sport INTEGER")
     if "sport" not in [r[1] for r in con.execute("PRAGMA table_info(events)")]:
         con.execute("ALTER TABLE events ADD COLUMN sport INTEGER")         # 1.2: the attacker's source port, for abuse reports
     if "src" not in [r[1] for r in con.execute("PRAGMA table_info(capped)")]:
@@ -3623,19 +3640,19 @@ def event_port(x):
 def report_parts(con, ip):
     # (text before the log lines, the log lines with the most telling first, text after), or None without any evidence.
     tcp = "ip=? AND kind IN " + REPORT_KINDS + " AND " + REPORT_TCP
-    last = con.execute("SELECT MAX(ts) FROM events WHERE " + tcp, (ip,)).fetchone()[0]
+    last = con.execute("SELECT MAX(ts) FROM events_all WHERE " + tcp, (ip,)).fetchone()[0]
     if not last:
         return None
     since = last - REPORT_DAYS * 86400
-    n = dict(con.execute("SELECT kind, COUNT(*) FROM events WHERE " + tcp + " AND ts>=? GROUP BY kind", (ip, since)).fetchall())
-    first = con.execute("SELECT MIN(ts) FROM events WHERE " + tcp + " AND ts>=?", (ip, since)).fetchone()[0]
+    n = dict(con.execute("SELECT kind, COUNT(*) FROM events_all WHERE " + tcp + " AND ts>=? GROUP BY kind", (ip, since)).fetchall())
+    first = con.execute("SELECT MIN(ts) FROM events_all WHERE " + tcp + " AND ts>=?", (ip, since)).fetchone()[0]
     more = con.execute("SELECT 1 FROM capped WHERE ip=? AND day>=? AND dropped>0 LIMIT 1", (ip, utc_day(since))).fetchone()
     pick, sess = [], {}
     for kind, most in REPORT_PICK + ((() if any(k != "connect" for k in n) else (("connect", 10),))):
         if not n.get(kind):
             continue
         same, kept = {}, 0
-        for x in con.execute("SELECT e.ts, e.src, e.kind, e.a, e.b, e.session, e.sport, s.proto FROM (SELECT * FROM events WHERE " + tcp +
+        for x in con.execute("SELECT e.ts, e.src, e.kind, e.a, e.b, e.session, e.sport, s.proto FROM (SELECT * FROM events_all WHERE " + tcp +
                              " AND kind=? AND ts>=? ORDER BY ts DESC LIMIT ?) e LEFT JOIN sessions s ON s.session=e.session ORDER BY e.ts DESC",
                              (ip, kind, since, most * 20)).fetchall():
             svc, what = rep_line(x)                # a script repeats itself: at most three lines that start alike
@@ -3647,7 +3664,7 @@ def report_parts(con, ip):
             port = event_port(x)
             if not port and x["session"]:          # a Cowrie session has its port on the connect line
                 if x["session"] not in sess:
-                    sess[x["session"]] = con.execute("SELECT ts, sport FROM events WHERE session=? AND +ip=? AND +kind='connect' AND sport IS NOT NULL "
+                    sess[x["session"]] = con.execute("SELECT ts, sport FROM events_all WHERE session=? AND +ip=? AND +kind='connect' AND sport IS NOT NULL "
                                                      "ORDER BY ts", (x["session"], ip)).fetchall()
                 port = next((c[1] for c in reversed(sess[x["session"]]) if c[0] <= x["ts"]), None)
             pick.append((x["ts"], svc, what, port))
@@ -3659,7 +3676,7 @@ def report_parts(con, ip):
              (n.get("exploit", 0), "exploit attempt"), (n.get("canary", 0), "request or login attempt on other services")]
     own = report_own(con)
     # Connections alone are a scan, not an attack: decided by what is stored, never by words an attacker wrote.
-    q = lambda sql: con.execute("SELECT a, b FROM events WHERE " + tcp + " AND ts>=? AND kind='canary' AND " + sql + " LIMIT 200", (ip, since)).fetchall()
+    q = lambda sql: con.execute("SELECT a, b FROM events_all WHERE " + tcp + " AND ts>=? AND kind='canary' AND " + sql + " LIMIT 200", (ip, since)).fetchall()
     attack = (set(n) - {"connect", "canary", "tarpit"} or q("b LIKE '{\"VNC Password\"%'") or q("src='traps' AND b LIKE 'relay: %'")
               or any(canary_is_login(a, b) for a, b in q("b LIKE '% / %'"))
               or con.execute("SELECT 1 FROM webhits WHERE ip=? AND ts>=? AND level='exploit' LIMIT 1", (ip, since)).fetchone())
@@ -4058,6 +4075,11 @@ def run_capped(cmd, timeout, limit):
 
 def recompute_session(con, sid):
     rows = con.execute("SELECT ts,ip,kind,a,b FROM events WHERE session=? ORDER BY ts,rowid", (sid,)).fetchall()
+    fold = con.execute("SELECT sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
+    if fold:                            # a late line for an old session: its connect and closed lines are in the session row
+        own = con.execute("SELECT ts,ip,kind,a,b FROM events_all WHERE session=? AND src='cowrie' AND kind IN ('connect','closed') "
+                          "ORDER BY kind DESC", (sid,)).fetchall()
+        rows = sorted(own[:1] + rows + own[1:], key=lambda x: x["ts"])
     if not rows:
         con.execute("DELETE FROM sessions WHERE session=?", (sid,))
         return
@@ -4100,6 +4122,80 @@ def recompute_session(con, sid):
     con.execute("INSERT OR REPLACE INTO sessions(session,ip,start,end,proto,port,version,hassh,duration,logins_ok,"
                 "logins_fail,cmds,files,tcpip,exploits,cmdhash,tty,termsize) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, ip, start, end, proto, port, version, hassh, dur, lo, lf, c, f, t, x, cmdhash, tty, termsize))
+    if fold:
+        if (start, end) == (own[0]["ts"], own[1]["ts"]):
+            con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=?", (fold["sport"], sid))
+        else:                           # the late line is outside the session: its own two lines go back as they were
+            for x, sport in ((own[0], fold["sport"]), (own[1], None)):
+                con.execute("INSERT OR IGNORE INTO events(h,ts,ip,src,kind,session,a,b,sport) VALUES(?,?,?,'cowrie',?,?,?,?,?)",
+                            (hashlib.sha1(("unfold|%s|%s" % (sid, x["kind"])).encode("utf-8", "replace")).hexdigest(),
+                             x["ts"], x["ip"], x["kind"], sid, x["a"], x["b"], sport))
+
+
+FOLD_SECS = 20                        # at most this long after each sync; a large history takes a day or so the first time
+FOLD_DAYS = 35                        # longer than every view that counts connections (at most 31 days)
+
+
+def fold_sessions(con, secs=None, step=250, cache_mb=48):
+    # More than half of the stored lines were "connect" and "closed", and the session row already says when, which protocol and
+    # port, and how long. Old ones live on there (plus the source port), and events_all gives them back. Only pairs that come
+    # back exactly the same are folded, and only finished sessions. Reading is done before the write lock is taken, and each
+    # step is small: the sync and the web pages wait a moment at most. The cache: every line sits in four indexes, and with
+    # SQLite's usual 2 MB nearly every delete is a disk read.
+    # secs: stop after this long and go on from there the next time (fold_from). Without it: everything, from the start.
+    t0 = time.monotonic()
+    cutoff, done = time.time() - FOLD_DAYS * 86400, 0
+    newest = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]     # never deleted: rowids must not be reused
+    cache = con.execute("PRAGMA cache_size").fetchone()[0]
+    con.execute("PRAGMA cache_size=%d" % (-1024 * cache_mb))
+    try:
+        at = float(get_meta(con, "fold_from", "0") or 0) if secs else 0.0
+        while secs is None or time.monotonic() - t0 < secs:
+            # A day of margin on the start, so a long session has ended before the position passes it.
+            part = con.execute("SELECT session, start FROM sessions WHERE start>? AND start<? AND end<? AND folded IS NULL ORDER BY start LIMIT ?",
+                               (at, cutoff - 86400, cutoff, step)).fetchall()
+            if not part:
+                break
+            at, part = part[-1]["start"], [x["session"] for x in part]
+            pairs = con.execute(
+                "SELECT s.session, c.rowid, d.rowid, c.sport, s.start, s.end FROM sessions s JOIN events c ON c.session=s.session AND +c.kind='connect' "
+                "JOIN events d ON d.session=s.session AND +d.kind='closed' WHERE s.session IN (%s) AND s.folded IS NULL "
+                "AND c.src='cowrie' AND d.src='cowrie' AND c.ip=s.ip AND d.ip=s.ip AND c.ts=s.start AND d.ts=s.end AND c.a IS s.proto "
+                "AND c.b IS CAST(s.port AS TEXT) AND d.a IS CAST(s.duration AS TEXT) AND d.b IS NULL AND d.sport IS NULL AND d.rowid<>? AND c.rowid<>? "
+                "AND (SELECT COUNT(*) FROM events x WHERE x.session=s.session AND +x.kind IN ('connect','closed'))=2" % ",".join("?" * len(part)),
+                part + [newest, newest]).fetchall()
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fold_from',?)", (repr(at),))
+                for sid, c, d, sport, start, end in pairs:       # an import may have changed the session since it was read
+                    if con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=? AND folded IS NULL AND start=? AND end=?",
+                                   (sport, sid, start, end)).rowcount:
+                        con.execute("DELETE FROM events WHERE rowid IN (?,?)", (c, d))
+                        done += 1
+            if secs:
+                time.sleep(.05)
+    finally:
+        con.execute("PRAGMA cache_size=%d" % cache)
+    if done:
+        log("debug" if secs else "info", "fold", sessions=done, msg="%d old sessions now keep their own connect and disconnect lines" % done)
+    return done
+
+
+def is_folded(con, x):
+    # A line the honeypot sends again (a quiet log keeps its lines for weeks) that is already kept in its session.
+    if x[4] not in ("connect", "closed") or not x[5] or x[1] >= time.time() - FOLD_DAYS * 86400:
+        return False
+    return con.execute("SELECT 1 FROM sessions WHERE session=? AND folded=1 AND ip=? AND %s=?" % ("start" if x[4] == "connect" else "end"),
+                       (x[5], x[2], x[1])).fetchone() is not None
+
+
+def events_stored(con):
+    # A folded session still holds two events.
+    return con.execute("SELECT (SELECT COUNT(*) FROM events) + 2 * (SELECT COUNT(*) FROM sessions WHERE folded=1)").fetchone()[0]
+
+
+def first_event(con):
+    return con.execute("SELECT MIN(t) FROM (SELECT MIN(ts) t FROM events UNION ALL SELECT MIN(start) FROM sessions)").fetchone()[0]
 
 
 def bait_flags(rows):
@@ -4315,6 +4411,7 @@ def store(con, rows):
         # The export can still send such lines after a restart, when the in-memory skip set starts empty.
         cutoff = time.time() - RETENTION_DAYS * 86400
         rows = [r for r in rows if r[1] >= cutoff]
+    rows = [r for r in rows if not is_folded(con, r)]
     if not rows:
         retry_seen(con)
         return 0
@@ -4531,7 +4628,7 @@ def sync_budget(con, rows, now=None):
         h, ip = x[0], x[2]
         # Costs nothing: too old to be stored, twice in this export, or (after a restart) already handled.
         if x[1] < cutoff or h in batch or con.execute("SELECT 1 FROM events WHERE h=?", (h,)).fetchone() or \
-                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone() or cap_forgotten(con, x):
+                con.execute("SELECT 1 FROM capped_seen WHERE h=?", (h,)).fetchone() or cap_forgotten(con, x) or is_folded(con, x):
             if h not in held:
                 keep.append(x)
             continue
@@ -4644,6 +4741,14 @@ TABLE_LABELS = {"events": "events", "sessions": "sessions", "capped_seen": "repe
 def tables_note(con):
     top = meta_json(con, "table_sizes", dict).get("top") or []
     return " · ".join("%s %.0f MB" % (TABLE_LABELS.get(t, t), n / 1048576) for t, n in top if n >= 1048576) or "not measured yet, or too small to matter"
+
+
+def free_note(con):
+    # Pages SQLite keeps for later after something was deleted. The file does not get smaller by itself.
+    free = con.execute("PRAGMA freelist_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+    if free < 10 * 1048576:
+        return "almost nothing"
+    return "%s MB, used again before the file grows (app.py compact gives it back to the disk)" % num(int(free / 1048576))
 
 
 def note_size(con):
@@ -5176,6 +5281,10 @@ def collector_loop():
             check_update(con)
         except Exception as e:
             set_meta(con, "last_notify_error", "%s %s" % (fmt_ts(time.time()), str(e)[:200]))
+        try:
+            fold_sessions(con, secs=FOLD_SECS)
+        except Exception as e:
+            set_meta(con, "last_fold_error", "%s %s" % (fmt_ts(time.time()), str(e)[:200]))
         if time.time() - last_ret > 86400:
             try:
                 retention(con)
@@ -7299,7 +7408,7 @@ def export_ip(ip):
     e = con.execute("SELECT * FROM enrich WHERE ip=?", (ip,)).fetchone()
     f = con.execute("SELECT * FROM flags WHERE ip=?", (ip,)).fetchone()
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ") if t else None
-    evs = con.execute("SELECT ts, src, kind, session, a, b, sport FROM events WHERE ip=? ORDER BY ts", (ip,)).fetchall()
+    evs = con.execute("SELECT ts, src, kind, session, a, b, sport FROM events_all WHERE ip=? ORDER BY ts", (ip,)).fetchall()
     sess = con.execute("SELECT * FROM sessions WHERE ip=? ORDER BY start", (ip,)).fetchall()
     nb = nb_get(con, ip)
     return {
@@ -7307,7 +7416,7 @@ def export_ip(ip):
         "summary": {k: r[k] for k in r.keys() if k not in ("first", "last")} | {"first_seen": iso(r["first"]), "last_seen": iso(r["last"])},
         "network": ({k: e[k] for k in e.keys() if k not in ("ip", "fetched", "ok")} | {"looked_up": iso(e["fetched"])}) if e else None,
         "manual_rule": {"rule": f["flag"], "note": f["note"]} if f else None,
-        "sessions": [{k: s[k] for k in s.keys() if k not in ("start", "end")} | {"start": iso(s["start"]), "end": iso(s["end"]),
+        "sessions": [{k: s[k] for k in s.keys() if k not in ("start", "end", "folded", "sport")} | {"start": iso(s["start"]), "end": iso(s["end"]),
                       "persona": PERSONA.get(s["port"] or 0)} for s in sess],
         "events": [{"time": iso(x["ts"]), "source": x["src"], "kind": x["kind"], "session": x["session"], "a": x["a"], "b": x["b"], "source_port": event_port(x)} for x in evs],
         "ids_alerts": [{"day": x["day"], "sid": x["sid"], "severity": x["sev"], "signature": x["sig"], "class": x["cat"], "proto": x["proto"],
@@ -7482,7 +7591,7 @@ def identity_stats(con):
     now, out = time.time(), {}
     # Time only counts where Huginn was collecting and still keeps the data. Pruned periods are unknown, not quiet, but a
     # quiet day while collecting is a real zero: so this is when anything at all was first kept, not the first web hit.
-    kept = max(con.execute("SELECT COALESCE(MIN(ts), ?) FROM events", (now,)).fetchone()[0], now - RETENTION_DAYS * 86400 if RETENTION_DAYS else 0)
+    kept = max(first_event(con) or now, now - RETENTION_DAYS * 86400 if RETENTION_DAYS else 0)
     for i, h in enumerate(hist):
         end = hist[i + 1]["ts"] if i + 1 < len(hist) else now
         current = i + 1 == len(hist)
@@ -8739,7 +8848,7 @@ def metrics_text(con, now=None):
             key = tuple(sorted(lab.items()))
             merged[key] = merged.get(key, 0) + n
         metric("events_last_24h", "gauge", "Events in the last 24 hours, by source, kind and decoy service.", [(dict(k), n) for k, n in sorted(merged.items())])
-        metric("events_stored", "gauge", "Events in the database.", [({}, con.execute("SELECT COUNT(*) FROM events").fetchone()[0])])
+        metric("events_stored", "gauge", "Events in the database.", [({}, events_stored(con))])
         metric("attackers", "gauge", "Addresses active within the window.",
                [({"window": w}, con.execute("SELECT COUNT(*) FROM ips WHERE last>=?", (now - sec,)).fetchone()[0])
                 for w, sec in (("1h", 3600), ("24h", 86400), ("7d", 7 * 86400), ("30d", 30 * 86400))])
@@ -8924,8 +9033,8 @@ def v_account(cur, ok="", err=""):
         size = os.path.getsize(DB_PATH) + (os.path.getsize(DB_PATH + "-wal") if os.path.exists(DB_PATH + "-wal") else 0)
     except OSError:
         size = 0
-    counts = con.execute("SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM ips), "
-                         "(SELECT COUNT(*) FROM enrich WHERE ok=1), (SELECT MIN(ts) FROM events)").fetchone()
+    counts = con.execute("SELECT ?, (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM ips), "
+                         "(SELECT COUNT(*) FROM enrich WHERE ok=1), ?", (events_stored(con), first_event(con))).fetchone()
     status = kv([("Version", esc(HUGINN_VERSION)), ("Last sync", "%s <span class=muted>(%s new rows, %ss)</span>" % (esc(ago(li)), esc(get_meta(con, "last_ingest_new", "0")), esc(get_meta(con, "last_ingest_secs", "–")))),
                  ("Sync error", esc(get_meta(con, "last_error", "") or "none")), ("Export warning", esc(get_meta(con, "last_export_warn", "") or "none")), ("Lookup error", esc(get_meta(con, "last_enrich_error", "") or "none")),
                  ("New page error", esc(get_meta(con, "last_seen_error", "") or "none")),
@@ -8935,7 +9044,7 @@ def v_account(cur, ok="", err=""):
                  ("Session recordings", disk_note()),
                  ("Collection", health_note(con)),
                  ("Honeypot protection", protection_note(con)),
-                 ("Disk", esc(growth_note(con))), ("Largest in the database", esc(tables_note(con))),
+                 ("Disk", esc(growth_note(con))), ("Largest in the database", esc(tables_note(con))), ("Free inside the database", esc(free_note(con))),
                  ("Repeated decoy tries", esc(capped_note(con))),
                  ("Sync gaps", gap_summary(con)),
                  ("Database backups", esc(backup_note(con))),
@@ -10846,6 +10955,37 @@ def need_service_user():
         sys.exit("Run this as RavenTrap's own user: runuser -u huginn -- python3 %s ..." % os.path.abspath(__file__))
 
 
+def compact_db():
+    # Folds old sessions and rewrites the database without its free pages. Needs the service stopped: nothing can be written meanwhile.
+    need_service_user()
+    os.makedirs(DATA, exist_ok=True)
+    lock = open(os.path.join(DATA, ".running"), "a")    # alone, like restore_db; stays locked until this function returns
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("RavenTrap is running. Stop it first: systemctl stop huginn")
+    if not os.path.exists(DB_PATH):
+        sys.exit("No database here yet: %s" % DB_PATH)
+    size, st = os.path.getsize(DB_PATH), os.statvfs(DATA)
+    if st.f_bavail * st.f_frsize < size * 2.2:          # SQLite writes a whole new copy, and then once more through its log
+        sys.exit("Not enough free disk: needs about %.0f MB. Nothing was changed." % (size * 2.2 / 1048576))
+    os.environ["SQLITE_TMPDIR"] = DATA                  # not /tmp: that can be in memory
+    init_db()
+    con = connect()
+    try:
+        n = fold_sessions(con, step=900, cache_mb=300)
+        con.execute("VACUUM")
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        result = con.execute("PRAGMA quick_check").fetchone()[0]
+    except sqlite3.Error as e:
+        sys.exit("Not finished: %s. The database is still whole." % e)
+    finally:
+        con.close()
+    if result != "ok":
+        sys.exit("The database is damaged: %s" % str(result)[:200])
+    print("%s old sessions folded. The database went from %.0f to %.0f MB." % (num(n), size / 1048576, os.path.getsize(DB_PATH) / 1048576))
+
+
 def list_backups():
     files = backup_files()
     if not files:
@@ -11046,7 +11186,9 @@ if __name__ == "__main__":
             print("Saved %s" % backup_db())
         except (RuntimeError, DatabaseDamaged) as e:
             sys.exit("No backup made: %s" % e)
+    elif cmd == "compact":
+        compact_db()
     elif cmd == "restore-db" and len(sys.argv) == 3:
         restore_db(sys.argv[2])
     else:
-        sys.exit("usage: app.py [serve|set-password|ingest-once|import FILE...|backup|backups|restore-db FILE]")
+        sys.exit("usage: app.py [serve|set-password|ingest-once|import FILE...|backup|backups|compact|restore-db FILE]")

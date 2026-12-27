@@ -104,7 +104,8 @@ def counts(db):
     c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     out = {t: c.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in ("ips", "sessions", "events", "files") if t in tables}
-    out["kinds"] = dict(c.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind").fetchall())
+    out["kinds"] = dict(c.execute("SELECT kind, COUNT(*) FROM %s GROUP BY kind" % ("events_all" if c.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='events_all'").fetchone() else "events")).fetchall())       # 1.3 folds old connect/closed lines
     c.close()
     return out
 
