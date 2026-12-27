@@ -21,7 +21,7 @@ class Base(unittest.TestCase):
         self.wipe()
         self.now = time.time()
         self.sent = []
-        self.fail = False
+        self.down = False
         for p in (mock.patch.object(app, "NTFY_URL", "http://ntfy.example/x"), mock.patch.object(app, "ntfy_post", self.post),
                   mock.patch.object(app, "inside_macs", lambda: self.macs)):
             p.start()
@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
             self.con.execute("DELETE FROM meta WHERE k LIKE 'inside%'")
 
     def post(self, body, title, prio=3):
-        if self.fail:
+        if self.down:
             raise OSError("down")
         self.sent.append((body, title, prio))
 
@@ -80,9 +80,9 @@ class Alerts(Base):
 
     def test_failed_alert_is_kept(self):
         self.hit(A, 445)
-        self.fail = True
+        self.down = True
         self.assertFalse(app.inside_alert(self.con, self.now + 1))
-        self.fail = False
+        self.down = False
         self.assertEqual(len(self.alert(60)), 1)
 
     def test_a_hit_stored_while_the_alert_goes_out_is_not_lost(self):
@@ -90,6 +90,34 @@ class Alerts(Base):
         self.alert(5)
         self.hit(A, 23, at=4)                                 # connected before the alert, written after it
         self.assertEqual(len(self.alert(3700)), 1)
+
+    def test_clock_set_back(self):                           # Codex 130 I1
+        self.hit(A, 445)
+        self.alert(1)
+        self.hit(A, 3389, at=-120)
+        self.assertEqual(len(self.alert(-119)), 1)
+
+    def test_scan_is_seen_after_a_delayed_first_alert(self):  # Codex 130 I2
+        self.hit(A, 21, 23)
+        self.down = True
+        self.alert(1)
+        self.down = False
+        self.assertEqual(self.alert(180)[0][2], 4)
+        self.hit(A, 445, at=181)
+        self.assertEqual(self.alert(182)[0][2], 5)
+
+    def test_sent_once_when_the_note_of_it_fails_at_first(self):  # Codex 130 I9
+        self.hit(A, 445)
+        real, n = app.ports_text, []
+
+        def shaky(p):
+            n.append(1)
+            if len(n) == 1:
+                raise app.sqlite3.OperationalError("database is locked")
+            return real(p)
+        with mock.patch.object(app, "ports_text", shaky):
+            self.assertEqual(len(self.alert(1)), 1)
+        self.assertEqual(self.alert(2), [])
 
     def test_known_and_back(self):
         self.hit(A, 445)
@@ -111,6 +139,16 @@ class Alerts(Base):
         (body, _t, _p), = self.alert(11)
         self.assertNotIn("Pi", body)
 
+    def test_new_machine_does_not_inherit_the_ports(self):   # Codex 130 I3
+        self.macs = {A: "aa:aa:aa:aa:aa:aa"}
+        self.hit(A, 21, 23, 445)
+        app.inside_device({"ip": A, "do": "known", "name": "Pi"})
+        self.macs = {A: "bb:bb:bb:bb:bb:bb"}
+        self.hit(A, 3389, at=10)
+        (body, _t, prio), = self.alert(11)
+        self.assertEqual(prio, 4)
+        self.assertNotIn("445", body)
+
     def test_without_ntfy_old_news_is_not_sent_later(self):
         self.hit(A, 445)
         with mock.patch.object(app, "NTFY_URL", ""):
@@ -121,7 +159,7 @@ class Alerts(Base):
         for i in range(30):
             self.hit("192.168.7.%d" % (100 + i), 445)
         (body, _t, _p), = self.alert(1)
-        self.assertIn("+22 more", body)
+        self.assertIn("+10 more", body)
 
     def test_internet_address_is_pointed_out(self):
         self.hit("8.8.4.4", 445)
@@ -140,14 +178,21 @@ class Store(Base):
         self.hit(A, 445, at=-100 * 86400)
         self.hit(B, 445, at=-100 * 86400)
         app.inside_device({"ip": B, "do": "known", "name": "nas"})
+        self.alert(1)
         app.inside_retention(self.con)
         self.assertEqual([x[0] for x in self.con.execute("SELECT ip FROM inside_dev")], [B])      # known stays known
         self.assertIn("<b>nas</b>", app.v_inside())
         with mock.patch.object(app, "INSIDE_MAX_DEV", 2):
             self.hit("192.168.7.50", 445)
-            self.hit("192.168.7.51", 445)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM inside_dev").fetchone()[0], 2)
-        self.assertIsNone(self.con.execute("SELECT 1 FROM inside_hits WHERE ip='192.168.7.51'").fetchone())
+            self.hit("192.168.7.51", 445)                     # nobody was told about .50 yet, so it stays
+            ips = lambda: {x[0] for x in self.con.execute("SELECT ip FROM inside_dev")}
+            self.assertEqual(ips(), {B, "192.168.7.50"})
+            app.inside_save({"on": "1", "ports": "21"})
+            app.inside_set_state(self.con, [21], {})
+            self.assertIn("no room", app.inside_problem(self.con, time.time() + 1000))
+            self.alert(2)
+            self.hit("192.168.7.51", 445)                     # now it makes room, the known one does not
+            self.assertEqual(ips(), {B, "192.168.7.51"})
 
     def test_addresses(self):
         self.assertEqual(app.inside_addr("::ffff:192.168.7.20"), A)
@@ -188,6 +233,23 @@ class Form(Base):
         self.assertIn("CAP_NET_BIND_SERVICE", h)
         self.assertIn("tripwire ports", app.v_settings().lower())
 
+    def test_known_devices_keep_their_buttons_behind_many_others(self):   # Codex 130 I8
+        self.hit(B, 445)
+        app.inside_device({"ip": B, "do": "known", "name": "nas"})
+        app.inside_store(self.con, {("10.1.%d.%d" % (i // 200, i % 200), "2026-12-27", 445): [1, self.now + i, self.now + i] for i in range(210)})
+        h = app.v_inside()
+        self.assertIn("<b>nas</b>", h)
+        self.assertIn("10 more not shown", h)
+
+    def test_a_restart_is_not_a_recovery(self):              # Codex 130 H1
+        app.inside_save({"on": "1", "ports": "21"})
+        app.inside_set_state(self.con, [], {21: "in use"})
+        app.set_meta(self.con, "health_alerted", '{"inside": 1}')
+        self.addCleanup(app.set_meta, app.db(), "health_alerted", "{}")
+        self.assertIn("21", app.inside_problem(self.con))
+        app.inside_set_state(self.con, [21], {})
+        self.assertEqual(app.inside_problem(self.con), "")
+
     def test_health_only_after_a_while(self):
         app.inside_save({"on": "1", "ports": "21"})
         app.inside_set_state(self.con, [], {21: "denied"})
@@ -205,9 +267,9 @@ class Listener(Base):
             if v:
                 return v
             time.sleep(.05)
-        self.fail_("timed out")
+        self.gave_up("timed out")
 
-    def fail_(self, m):
+    def gave_up(self, m):
         raise AssertionError(m)
 
     def test_end_to_end(self):

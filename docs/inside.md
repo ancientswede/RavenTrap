@@ -35,6 +35,7 @@ They go to the same ntfy topic as the rest.
 - Only what reaches RavenTrap's own address: devices on the same network, and other networks that your router lets through to it.
 - Half-open scans (`nmap -sS`): they never complete the connection. Leaving them out also means the source address is always real.
 - A device that attacks something else and never touches RavenTrap.
+- More than 2000 addresses at once: the ones that were quiet longest make room, and RavenTrap warns when there is none.
 
 It is a tripwire, not a guarantee. Silence means nobody touched it.
 

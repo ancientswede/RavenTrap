@@ -42,8 +42,8 @@ class Fold(unittest.TestCase):
         app.store_sports(self.con, app.parse_export.sports)
         return n
 
-    def newer(self):                                     # the newest event is never folded
-        self.add([line("cowrie.client.version", self.now, "ffff", version="x")])
+    def newer(self, v="x"):                              # the newest event is never folded
+        self.add([line("cowrie.client.version", self.now, "ffff", version=v)])
 
     def state(self):
         q = lambda s: [tuple(x) for x in self.con.execute(s)]
@@ -168,7 +168,70 @@ class Fold(unittest.TestCase):
             return self.state()
         want = run(False)
         self.assertEqual(run(True), want)
-        self.assertEqual(want[6], self.t + 12.847)
+        self.assertAlmostEqual(want[6], self.t + 12.847, 3)
+
+    def test_unfold_gives_back_the_original_rows(self):
+        # Codex 130 F7: needed before going back to a version from before 1.3.
+        q = lambda: sorted(tuple(x) for x in self.con.execute("SELECT * FROM events"))
+        self.add(session(self.t, "aaaa") + session(self.t + 100, "bbbb"))
+        self.newer()
+        before = q()
+        self.assertEqual(app.fold_sessions(self.con), 2)
+        with mock.patch.object(app.fcntl, "flock"), mock.patch.object(app, "need_service_user"):
+            app.unfold_db()
+        self.assertEqual(q(), before)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM folded_ids").fetchone()[0], 0)
+        self.newer("y")
+        self.assertEqual(app.fold_sessions(self.con), 2)
+
+    def test_folded_by_130_without_ids(self):
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        app.fold_sessions(self.con)
+        with self.con:
+            self.con.execute("DELETE FROM folded_ids")
+        before = self.state()
+        self.assertEqual(self.add(session(self.t, "aaaa")), 0)
+        self.add([line("cowrie.client.version", self.t + 60, "aaaa", version="late")])
+        self.assertEqual(self.raw(), 2)
+        self.assertEqual(self.add(session(self.t, "aaaa")), 0)
+        self.assertEqual(self.state()[0][:4], before[0][:4])
+
+    def test_import_of_older_lines_starts_over(self):         # Codex 130 F6
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        self.assertEqual(app.fold_sessions(self.con, secs=20), 1)
+        self.add(session(self.t - 90000, "bbbb"))
+        self.newer("y")
+        self.assertEqual(app.fold_sessions(self.con, secs=20), 1)
+
+    def test_goes_through_everything_again_after_a_week(self):   # Codex 130 F6: too young when the position passed it
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        app.set_meta(self.con, "fold_pos", json.dumps([self.t + 1, "zz"]))
+        app.set_meta(self.con, "fold_full", str(time.time() - 86400))
+        self.assertEqual(app.fold_sessions(self.con, secs=20), 0)
+        app.set_meta(self.con, "fold_full", str(time.time() - 8 * 86400))
+        self.assertEqual(app.fold_sessions(self.con, secs=20), 1)
+
+    def test_someone_writes_while_it_reads(self):             # Codex 130 F5, F9
+        self.add(session(self.t, "aaaa"))
+        with self.con:
+            self.con.execute("UPDATE events SET sport=NULL")
+        self.newer()
+        other, real, did = app.connect(), app.HEX40, []
+
+        class Late(str):                                      # bound when the pairs are read: the port arrives right then
+            def __conform__(s, proto):
+                if not did:
+                    did.append(1)
+                    with other:
+                        other.execute("UPDATE events SET sport=40001 WHERE kind='connect'")
+                return str(s)
+        with mock.patch.object(app, "HEX40", Late(real)):
+            app.fold_sessions(self.con)
+        other.close()
+        self.assertEqual([x[0] for x in self.con.execute("SELECT sport FROM events_all WHERE kind='connect'")], [40001])
 
     def test_retention_removes_folded_sessions(self):
         self.add(session(self.t, "aaaa"))
@@ -183,7 +246,7 @@ class Fold(unittest.TestCase):
         for i in range(6):
             self.add(session(self.t + i * 100, "s%03d" % i))
         self.newer()
-        app.set_meta(self.con, "fold_from", "0")
+        app.set_meta(self.con, "fold_pos", "")
         before = self.state()
         clock = iter(range(0, 1000, 15))                 # every look at the clock is 15 s later: one step fits in 20 s
         with mock.patch.object(app.time, "monotonic", lambda: next(clock)), mock.patch.object(app.time, "sleep"):

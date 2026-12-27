@@ -116,12 +116,23 @@ restore_db() {  # restore_db BACKUPDIR: put that backup's database copy back (th
   return $rc
 }
 
+unfold_for() {  # unfold_for BACKUPDIR: versions before 1.3 cannot read folded sessions and would lose their lines
+  if grep -q events_all "$1/app.py" || ! grep -q '"unfold"' "$DIR/app.py" || [ ! -f "$DB" ]; then return 0; fi
+  local owner; owner=$(stat -c %U "$BASE/data")
+  systemctl stop "$SVC"
+  systemd-run --quiet --wait --pipe --collect --uid="$owner" --gid="$(id -gn "$owner")" -p EnvironmentFile=-"$DIR/.env" -p UMask=0027 \
+    /usr/bin/python3 "$DIR/app.py" unfold
+}
+
 # ------------------------------------------------------------------ rollback
 if [ "$ROLLBACK" = 1 ]; then
   LAST=$(backups_newest_first | head -1)
   [ -n "$LAST" ] || die "No backup found in $BK."
   OLDV=$(ver "$LAST/app.py")
   say "Rolling back to $OLDV"
+  if [ "$WITHDB" = 0 ]; then
+    unfold_for "$LAST" || { systemctl start "$SVC"; die "The database could not be made ready for $OLDV. Nothing was changed."; }
+  fi
   restore "$LAST"
   if [ "$WITHDB" = 1 ]; then
     systemctl stop "$SVC"
@@ -212,6 +223,7 @@ if install_new && wait_for "$NEW"; then
 else
   warn "RavenTrap $NEW did not come up — rolling back to $OLD"
   journalctl -u "$SVC" -n 15 --no-pager -o cat 2>/dev/null | sed 's/^/      /' || true
+  unfold_for "$B" || warn "some old sessions could not be made readable for $OLD, see above"
   restore "$B" || warn "the rollback had errors, see above"
   # The new version may have changed the database before it failed: put the copy from just before the update back too.
   if [ -f "$B/huginn.db.gz" ]; then

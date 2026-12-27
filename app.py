@@ -13,8 +13,12 @@ CHANGELOG = [
      '- New: Inside. RavenTrap listens on a few ports that nothing at home should use (21, 23, 445, 3389, 5900) and alerts at once when a '
      'device on your network connects. Off by default: Settings, Inside. Nothing to log in to, no new machine, and '
      'the addresses never reach blocklists, lookups or reports. Guide: docs/inside.md\n'
-     '- Fixed (1.3.0): a late or repeated log line for a session older than 35 days could replace or double its connect and disconnect lines.\n'
-     '- Fixed (1.3.0): with a history limit, the first line of a session across that limit stayed until the rest was gone.'),
+     '- Fixed (1.3.0): late, repeated or imported log lines for a session older than 35 days could replace, double or lose its '
+     'connect and disconnect lines. RavenTrap now keeps the original id of every line\n'
+     '- Fixed (1.3.0): going back to a version before 1.3 hid those lines, and could lose them. update-huginn.sh --rollback now '
+     'puts them back first\n'
+     '- Fixed (1.3.0): with a history limit, the first line of a session across that limit stayed too long\n'
+     '- Fixed (1.3.0): lines with the same time always come in the same order in exports, and an upgrade that was cut off is repaired at the next start'),
     ('1.3.0', '2026-12-27',
      'A database that grows much slower.\n'
      '- The connect and disconnect lines of Cowrie sessions older than 35 days are kept in the session itself. Nothing is '
@@ -764,6 +768,8 @@ CREATE TABLE IF NOT EXISTS capped(ip TEXT, svc TEXT, day TEXT, kept INTEGER, dro
 CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, ip TEXT, start REAL, end REAL, proto TEXT, port INTEGER,
   version TEXT, hassh TEXT, duration REAL, logins_ok INTEGER, logins_fail INTEGER, cmds INTEGER, files INTEGER,
   tcpip INTEGER, exploits INTEGER, cmdhash TEXT, folded INTEGER, sport INTEGER);
+-- The ids (sha1 of the log line) of the two lines a folded session took over: the same line sent again is not new.
+CREATE TABLE IF NOT EXISTS folded_ids(session TEXT PRIMARY KEY, c BLOB, d BLOB) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS se_ip ON sessions(ip, start);
 CREATE INDEX IF NOT EXISTS se_start ON sessions(start);
 CREATE INDEX IF NOT EXISTS se_hassh ON sessions(hassh);
@@ -785,8 +791,8 @@ CREATE INDEX IF NOT EXISTS seen_obs ON seen(observed);
 -- Inside (tripwire ports for the LAN). Kept apart from everything about attackers: never in ips, feeds, lookups, reports or exports.
 CREATE TABLE IF NOT EXISTS inside_hits(ip TEXT, day TEXT, port INTEGER, n INTEGER, first REAL, last REAL, PRIMARY KEY(ip, day, port));
 CREATE INDEX IF NOT EXISTS inside_last ON inside_hits(last);
-CREATE TABLE IF NOT EXISTS inside_dev(ip TEXT PRIMARY KEY, mac TEXT, name TEXT, known INTEGER DEFAULT 0, known_mac TEXT,
-  told REAL DEFAULT 0, alerted REAL DEFAULT 0, told_ports INTEGER DEFAULT 0);   -- told: the newest connection an alert covered
+CREATE TABLE IF NOT EXISTS inside_dev(ip TEXT PRIMARY KEY, mac TEXT, name TEXT, known INTEGER DEFAULT 0, known_mac TEXT, last REAL,
+  new_ports TEXT DEFAULT '', told_ports TEXT DEFAULT '', alerted REAL DEFAULT 0);   -- ports not told about yet; ports in the last alert; when
 CREATE TABLE IF NOT EXISTS gaps(start REAL PRIMARY KEY, end REAL);
 CREATE TABLE IF NOT EXISTS web_identities(ts REAL PRIMARY KEY, id TEXT, kind TEXT, label TEXT);
 CREATE TABLE IF NOT EXISTS webhits(h TEXT PRIMARY KEY, ip TEXT, ts REAL, level TEXT, type TEXT, cve TEXT, sev INTEGER, rule TEXT, robots INTEGER, reply TEXT);
@@ -857,6 +863,7 @@ def init_db():
         con.execute("ALTER TABLE sessions ADD COLUMN termsize TEXT")
     if "folded" not in cols:                                               # 1.3: see fold_sessions
         con.execute("ALTER TABLE sessions ADD COLUMN folded INTEGER")
+    if "sport" not in cols:                                                # asked for on its own: a start may have been cut off between them
         con.execute("ALTER TABLE sessions ADD COLUMN sport INTEGER")
     if "sport" not in [r[1] for r in con.execute("PRAGMA table_info(events)")]:
         con.execute("ALTER TABLE events ADD COLUMN sport INTEGER")         # 1.2: the attacker's source port, for abuse reports
@@ -1488,7 +1495,7 @@ def parse_export(text, skip):
             except Exception:
                 port = None
             if port:
-                sports.append((port, h))
+                sports.append((port, h, r[4]))
             if section == "TRAPS" and r[5] and r[6].startswith("relay: "):
                 try:
                     m = trap_mail(line)
@@ -2274,6 +2281,7 @@ INSIDE_SCAN = 3                       # ...plus one more when it turns out to tr
 INSIDE_SETTLE = 3.0                   # seconds to let a scan reach the other ports before the first alert
 INSIDE_GAP = 30                       # seconds between two messages, whatever happens
 INSIDE_KEEP = 90                      # days
+INSIDE_LINES = 20                     # devices named in one message
 INSIDE_MAX_DEV = 2000                 # addresses per write and in the table: IPv6 gives one machine as many as it likes
 INSIDE_RETRY = 15                     # seconds between attempts to open a port that could not be opened
 INSIDE_STARTED = time.time()
@@ -2342,8 +2350,17 @@ def inside_macs():
     return out
 
 
+def ports_of(text):
+    return {int(x) for x in (text or "").split(",") if x}
+
+
+def ports_text(ports):
+    return ",".join(map(str, sorted(ports)))
+
+
 def inside_store(con, hits):
-    # hits: {(ip, day, port): [n, first, last]}
+    # hits: {(ip, day, port): [n, first, last]}. What an alert has not covered yet is kept as ports, not as times: a clock that
+    # is set back must not hide anything.
     macs = inside_macs()
     with con:
         con.execute("BEGIN IMMEDIATE")
@@ -2351,20 +2368,30 @@ def inside_store(con, hits):
         for (ip, day, port), (n, first, last) in hits.items():
             mac = macs.get(ip)
             d = con.execute("SELECT mac, known, known_mac FROM inside_dev WHERE ip=?", (ip,)).fetchone()
+            if d and mac and d["known"] and d["known_mac"] and d["known_mac"] != mac:
+                # Another machine has this address now: a new device, without the name and the history of the old one.
+                con.execute("DELETE FROM inside_hits WHERE ip=?", (ip,))
+                con.execute("DELETE FROM inside_dev WHERE ip=?", (ip,))
+                have, d = have - 1, None
             if not d:
                 if have >= INSIDE_MAX_DEV:
-                    continue
+                    # Room is made by the one that was quiet longest, but not by a known one or one nobody was told about.
+                    old = con.execute("SELECT ip FROM inside_dev WHERE known=0 AND new_ports='' ORDER BY last LIMIT 1").fetchone()
+                    if not old:
+                        con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('inside_full',?)", (str(time.time()),))
+                        continue
+                    con.execute("DELETE FROM inside_hits WHERE ip=?", (old["ip"],))
+                    con.execute("DELETE FROM inside_dev WHERE ip=?", (old["ip"],))
+                    have -= 1
                 have += 1
                 con.execute("INSERT INTO inside_dev(ip, mac) VALUES(?,?)", (ip, mac))
             elif mac:
-                con.execute("UPDATE inside_dev SET mac=? WHERE ip=?", (mac, ip))
-                if d["known"] and d["known_mac"] and d["known_mac"] != mac:
-                    # Another machine has this address now: being known was about the old one.
-                    con.execute("UPDATE inside_dev SET known=0, known_mac=NULL, name=NULL, alerted=0, told_ports=0 WHERE ip=?", (ip,))
-                elif d["known"] and not d["known_mac"]:
-                    con.execute("UPDATE inside_dev SET known_mac=? WHERE ip=?", (mac, ip))
+                con.execute("UPDATE inside_dev SET mac=?, known_mac=CASE WHEN known=1 THEN ? END WHERE ip=?", (mac, mac, ip))
             con.execute("INSERT INTO inside_hits(ip, day, port, n, first, last) VALUES(?,?,?,?,?,?) ON CONFLICT(ip, day, port) DO UPDATE SET "
                         "n=n+excluded.n, first=MIN(first, excluded.first), last=MAX(last, excluded.last)", (ip, day, port, n, first, last))
+            d = con.execute("SELECT known, new_ports FROM inside_dev WHERE ip=?", (ip,)).fetchone()
+            con.execute("UPDATE inside_dev SET last=?, new_ports=? WHERE ip=?",
+                        (last, "" if d["known"] else ports_text(ports_of(d["new_ports"]) | {port}), ip))
 
 
 def inside_set_state(con, ok, bad):
@@ -2411,8 +2438,13 @@ def inside_listen():
                     new, tried = want - set(socks), mono
                 for port in sorted(new):
                     try:
-                        socks[port] = inside_open(host, port)
-                        sel.register(socks[port], selectors.EVENT_READ, port)
+                        s = inside_open(host, port)
+                        try:
+                            sel.register(s, selectors.EVENT_READ, port)
+                        except (OSError, ValueError):
+                            s.close()
+                            raise
+                        socks[port] = s
                         bad.pop(port, None)
                     except OSError as e:
                         bad[port] = "denied" if e.errno in (errno.EACCES, errno.EPERM) else "in use" if e.errno == errno.EADDRINUSE else str(e)[:80]
@@ -2462,16 +2494,15 @@ def inside_listen():
 
 
 def inside_news(con, now):
-    # Devices to tell about: [(ip, name, ports, newest connection)]. Known ones never.
+    # Devices to tell about: [(ip, name, ports)]. Known ones never.
     out = []
-    for d in con.execute("SELECT d.ip, d.name, d.told, d.alerted, d.told_ports, MAX(h.last) l FROM inside_dev d JOIN inside_hits h USING(ip) "
-                         "WHERE d.known=0 GROUP BY d.ip HAVING l>d.told").fetchall():
-        fresh = not 0 <= now - d["alerted"] < INSIDE_QUIET                # a clock set back does not silence it
-        # Within the hour: also the ports of the alert itself, so 1 + 2 more ports is a scan of 3.
-        ports = [x[0] for x in con.execute("SELECT DISTINCT port FROM inside_hits WHERE ip=? AND last>? ORDER BY port",
-                                           (d["ip"], d["told"] if fresh else min(d["told"], d["alerted"] - 60)))]
-        if fresh or d["told_ports"] < INSIDE_SCAN <= len(ports):
-            out.append((d["ip"], d["name"], ports, d["l"]))
+    for d in con.execute("SELECT ip, name, new_ports, told_ports, alerted FROM inside_dev WHERE known=0 AND new_ports<>''").fetchall():
+        ports, told = ports_of(d["new_ports"]), ports_of(d["told_ports"])
+        if 0 <= now - d["alerted"] < INSIDE_QUIET:        # (a clock set back does not silence it)
+            ports |= told                                 # 1 port in the alert and 2 more now is a scan of 3
+            if not len(told) < INSIDE_SCAN <= len(ports):
+                continue
+        out.append((d["ip"], d["name"], sorted(ports)))
     return out
 
 
@@ -2481,11 +2512,11 @@ def inside_public(ip):
 
 def inside_message(news):
     lines = []
-    for ip, name, ports, _last in sorted(news, key=lambda x: (-len(x[2]), x[0]))[:8]:
+    for ip, name, ports in sorted(news, key=lambda x: (-len(x[2]), x[0]))[:INSIDE_LINES]:
         lines.append("%s%s: %s%s" % (ip, " (%s)" % name if name else "", ", ".join(inside_port_label(p) for p in ports[:8]),
                                      " +%d" % (len(ports) - 8) if len(ports) > 8 else ""))
-    if len(news) > 8:
-        lines.append("+%d more" % (len(news) - 8))
+    if len(news) > INSIDE_LINES:
+        lines.append("+%d more devices: see Inside in RavenTrap" % (len(news) - INSIDE_LINES))
     if any(inside_public(x[0]) for x in news):
         lines.append("An address from the internet got here: check your router for a port forward to RavenTrap")
     scan = any(len(x[2]) >= INSIDE_SCAN for x in news)
@@ -2505,16 +2536,29 @@ def inside_alert(con, now=None):
             set_meta(con, "ntfy_error", "%s %s" % (fmt_ts(now), str(e)[:120]))
             return False
     # Also without ntfy: turning it on later must not send old news.
-    with con:
-        con.executemany("UPDATE inside_dev SET told=?, alerted=?, told_ports=? WHERE ip=?", [(last, now, len(ports), ip) for ip, _n, ports, last in news])
-    return True
+    for left in range(4, -1, -1):
+        try:
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                for ip, _name, ports in news:                    # what came in while it was sent stays new
+                    d = con.execute("SELECT new_ports FROM inside_dev WHERE ip=?", (ip,)).fetchone()
+                    if d:
+                        con.execute("UPDATE inside_dev SET new_ports=?, told_ports=?, alerted=? WHERE ip=?",
+                                    (ports_text(ports_of(d["new_ports"]) - set(ports)), ports_text(ports), now, ip))
+            return True
+        except sqlite3.Error:                                    # the message is out: do not send it again for this
+            if con.in_transaction:
+                con.rollback()
+            if not left:
+                raise
+            INSIDE_STOP.wait(1)
 
 
 def inside_alert_loop():
-    con = connect()
-    wait = 5.0
+    con, wait = None, 5.0
     while not INSIDE_STOP.is_set():
         try:
+            con = con or connect()
             if _inside_wake.wait(wait):
                 _inside_wake.clear()
                 INSIDE_STOP.wait(INSIDE_SETTLE)
@@ -2525,29 +2569,36 @@ def inside_alert_loop():
             wait = 30.0
         except Exception as e:
             log("error", "inside_alert", repr(e))
-            if con.in_transaction:
+            if con and con.in_transaction:
                 con.rollback()
             INSIDE_STOP.wait(30)
-    con.close()
+    if con:
+        con.close()
 
 
 def inside_problem(con, now=None):
     # On, but a port is not open. Some patience first: the ports below 1024 need a command on the machine.
     now = now or time.time()
     conf = inside_settings(con)
-    if not conf["on"] or now - max(conf["since"], INSIDE_STARTED) < 900:
+    if not conf["on"]:
         return ""
     ok, bad = inside_state(con)
+    if now - max(conf["since"], INSIDE_STARTED) < 900 and not ((bad or not ok) and "inside" in meta_json(con, "health_alerted", dict)):
+        return ""                                         # (told about before a restart: not "back to normal" until it is)
     if bad:
         return "Inside cannot listen on TCP %s" % ", ".join("%d (%s)" % (p, e) for p, e in sorted(bad.items()))
-    return "" if ok else "Inside is on but not listening"
+    if not ok:
+        return "Inside is on but not listening"
+    if now - meta_float(con, "inside_full") < 86400:
+        return "Inside has no room for more devices (%d): forget some known ones" % INSIDE_MAX_DEV
+    return ""
 
 
 def inside_retention(con):
     keep = min(INSIDE_KEEP, RETENTION_DAYS) if RETENTION_DAYS > 0 else INSIDE_KEEP
     with con:
         con.execute("DELETE FROM inside_hits WHERE last < ?", (time.time() - keep * 86400,))
-        con.execute("DELETE FROM inside_dev WHERE known=0 AND ip NOT IN (SELECT ip FROM inside_hits)")
+        con.execute("DELETE FROM inside_dev WHERE known=0 AND new_ports='' AND ip NOT IN (SELECT ip FROM inside_hits)")
 
 
 def inside_port_label(p):
@@ -2627,10 +2678,10 @@ def inside_device(f):
         if not d or do not in ("known", "alert", "forget"):
             return False
         if do == "known":
-            con.execute("UPDATE inside_dev SET known=1, known_mac=?, name=? WHERE ip=?", (d["mac"], clean((f.get("name") or "").strip(), 40) or None, ip))
+            con.execute("UPDATE inside_dev SET known=1, known_mac=?, name=?, new_ports='' WHERE ip=?", (d["mac"], clean((f.get("name") or "").strip(), 40) or None, ip))
         elif do == "alert":
             # From now on: what it did while it was known is not news.
-            con.execute("UPDATE inside_dev SET known=0, known_mac=NULL, told=?, alerted=0, told_ports=0 WHERE ip=?", (time.time(), ip))
+            con.execute("UPDATE inside_dev SET known=0, known_mac=NULL, new_ports='', told_ports='', alerted=0 WHERE ip=?", (ip,))
         else:
             con.execute("DELETE FROM inside_hits WHERE ip=?", (ip,))
             con.execute("DELETE FROM inside_dev WHERE ip=?", (ip,))
@@ -2641,8 +2692,10 @@ def v_inside():
     con = db()
     conf = inside_settings(con)
     badge, state = inside_status(con)
-    rows = con.execute("SELECT d.ip, d.name, d.mac, d.known, COALESCE(SUM(h.n),0) n, MIN(h.first) f, MAX(h.last) l FROM inside_dev d LEFT JOIN inside_hits h USING(ip) "
-                       "GROUP BY d.ip ORDER BY d.known, l DESC LIMIT 200").fetchall()
+    q = ("SELECT d.ip, d.name, d.mac, d.known, COALESCE(SUM(h.n),0) n, MIN(h.first) f, MAX(h.last) l FROM inside_dev d LEFT JOIN inside_hits h USING(ip) "
+         "WHERE d.known=? GROUP BY d.ip ORDER BY l DESC LIMIT ?")
+    rows = con.execute(q, (0, 200)).fetchall() + con.execute(q, (1, 500)).fetchall()      # known ones always have their buttons
+    more = con.execute("SELECT COUNT(*) FROM inside_dev").fetchone()[0] - len(rows)
     trs = ""
     for x in rows:
         ports = con.execute("SELECT port, SUM(n) n FROM inside_hits WHERE ip=? GROUP BY port ORDER BY port", (x["ip"],)).fetchall()
@@ -2659,7 +2712,7 @@ def v_inside():
                    esc(", ".join(inside_port_label(p["port"]) for p in ports)), num(x["n"]), esc(fmt_tss(x["f"])) if x["f"] else "–", esc(ago(x["l"])) if x["l"] else "–", act))
     if trs:
         lst = ('<div class="card"><h3>Devices</h3><div class="scroll tall"><table class="in-t"><thead><tr><th>Device</th><th>Ports</th><th class=num>Connections</th>'
-               '<th>First</th><th>Last</th><th></th></tr></thead><tbody>%s</tbody></table></div></div>' % trs)
+               '<th>First</th><th>Last</th><th></th></tr></thead><tbody>%s</tbody></table></div>%s</div>' % (trs, '<p class="muted small">%s more not shown.</p>' % num(more) if more > 0 else ""))
     else:
         lst = '<div class="card"><p class="empty">%s</p></div>' % (
             "Nothing has touched the ports. That is how it should be." if conf["on"] else 'Off. Turn it on under <a href="/settings#inside">Settings, Inside</a>.')
@@ -2738,9 +2791,13 @@ def store_mails(con, mails):
 
 
 def store_sports(con, sports):
-    # Beside store(), like the mails: lines the export sends again after an upgrade get their port too.
+    # Beside store(), like the mails: lines the export sends again after an upgrade get their port too, also when the line
+    # lives in its session by now. sports: [(port, id of the line, session)]
     with con:
-        con.executemany("UPDATE events SET sport=? WHERE h=? AND sport IS NULL", sports)
+        con.executemany("UPDATE events SET sport=? WHERE h=? AND sport IS NULL", [x[:2] for x in sports])
+        con.executemany("UPDATE sessions SET sport=? WHERE session=? AND folded=1 AND sport IS NULL AND "
+                        "EXISTS (SELECT 1 FROM folded_ids i WHERE i.session=sessions.session AND i.c=?)",
+                        [(x[0], x[2], bytes.fromhex(x[1])) for x in sports if len(x) > 2 and x[2]])
 
 
 def store_files(con, files):
@@ -4496,24 +4553,31 @@ def run_capped(cmd, timeout, limit):
 
 # ---------------------------------------------------------------- aggregation
 
+FOLDED_SQL = ("SELECT s.ip, s.start, s.end, s.proto, CAST(s.port AS TEXT) port, CAST(s.duration AS TEXT) dur, s.sport, i.c, i.d "
+              "FROM sessions s LEFT JOIN folded_ids i USING(session) WHERE s.session=? AND s.folded=1")
+
+
 def unfold_hash(sid, kind):
+    # For sessions folded by 1.3.0, which did not keep the ids.
     return hashlib.sha1(("unfold|%s|%s" % (sid, kind)).encode("utf-8", "replace")).hexdigest()
 
 
 def unfold_session(con, sid):
     # The two lines of a folded session go back among the events as they were. In the caller's transaction.
-    x = con.execute("SELECT ip, start, end, proto, CAST(port AS TEXT) port, CAST(duration AS TEXT) dur, sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
+    x = con.execute(FOLDED_SQL, (sid,)).fetchone()
     if x:
+        ids = {"connect": x["c"], "closed": x["d"]}
         for kind, ts, a, b, sport in (("connect", x["start"], x["proto"], x["port"], x["sport"]), ("closed", x["end"], x["dur"], None, None)):
             con.execute("INSERT OR IGNORE INTO events(h,ts,ip,src,kind,session,a,b,sport) VALUES(?,?,?,'cowrie',?,?,?,?,?)",
-                        (unfold_hash(sid, kind), ts, x["ip"], kind, sid, a, b, sport))
+                        (ids[kind].hex() if ids[kind] else unfold_hash(sid, kind), ts, x["ip"], kind, sid, a, b, sport))
         con.execute("UPDATE sessions SET folded=NULL WHERE session=?", (sid,))
+        con.execute("DELETE FROM folded_ids WHERE session=?", (sid,))
 
 
 def recompute_session(con, sid):
     q = "SELECT ts,ip,kind,a,b FROM events WHERE session=? ORDER BY ts,rowid"
     rows = con.execute(q, (sid,)).fetchall()
-    fold = con.execute("SELECT ip, start, end, proto, CAST(port AS TEXT) port, CAST(duration AS TEXT) dur, sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
+    fold = con.execute(FOLDED_SQL, (sid,)).fetchone()
     if fold:                            # a late line for an old session: its connect and closed lines are in the session row
         if any(x["kind"] in ("connect", "closed") or not fold["start"] <= x["ts"] <= fold["end"] for x in rows):
             # It changes what the row says about those two (Codex 130 F1): back to stored lines, and count as usual.
@@ -4569,6 +4633,8 @@ def recompute_session(con, sid):
 
 
 FOLD_SECS = 20                        # at most this long after each sync; a large history takes a day or so the first time
+FOLD_AGAIN = 7 * 86400
+HEX40 = "[0-9a-f]" * 40
 FOLD_DAYS = 35                        # longer than every view that counts connections (at most 31 days)
 
 
@@ -4578,36 +4644,50 @@ def fold_sessions(con, secs=None, step=250, cache_mb=48):
     # back exactly the same are folded, and only finished sessions. Reading is done before the write lock is taken, and each
     # step is small: the sync and the web pages wait a moment at most. The cache: every line sits in four indexes, and with
     # SQLite's usual 2 MB nearly every delete is a disk read.
-    # secs: stop after this long and go on from there the next time (fold_from). Without it: everything, from the start.
+    # secs: stop after this long and go on from there the next time (fold_pos). Without it: everything, from the start.
     t0 = time.monotonic()
     cutoff, done = time.time() - FOLD_DAYS * 86400, 0
     newest = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]     # never deleted: rowids must not be reused
     cache = con.execute("PRAGMA cache_size").fetchone()[0]
     con.execute("PRAGMA cache_size=%d" % (-1024 * cache_mb))
     try:
-        at = float(get_meta(con, "fold_from", "0") or 0) if secs else 0.0
+        # The position: [start, session] of the last one looked at. Now and then from the beginning again: a very long session
+        # may have been too young when the position passed it. An import of old lines also starts it over (store).
+        pos = meta_json(con, "fold_pos", list) if secs else []
+        if not (len(pos) == 2 and isinstance(pos[0], (int, float)) and isinstance(pos[1], str)):
+            pos = []
+        if secs and pos and time.time() - meta_float(con, "fold_full") > FOLD_AGAIN:
+            pos = []
+        if secs and not pos:
+            set_meta(con, "fold_full", str(time.time()))
+        at, sid0 = pos or (0.0, "")
         while secs is None or time.monotonic() - t0 < secs:
-            # A day of margin on the start, so a long session has ended before the position passes it.
-            part = con.execute("SELECT session, start FROM sessions WHERE start>? AND start<? AND end<? AND folded IS NULL ORDER BY start LIMIT ?",
-                               (at, cutoff - 86400, cutoff, step)).fetchall()
+            seen = con.execute("PRAGMA data_version").fetchone()[0]
+            # A day of margin on the start, so most long sessions have ended before the position passes them.
+            part = con.execute("SELECT session, start FROM sessions WHERE start>=? AND (start>? OR session>?) AND start<? AND end<? AND folded IS NULL "
+                               "ORDER BY start, session LIMIT ?", (at, at, sid0, cutoff - 86400, cutoff, step)).fetchall()
             if not part:
                 break
-            at, part = part[-1]["start"], [x["session"] for x in part]
+            to, part = (part[-1]["start"], part[-1]["session"]), [x["session"] for x in part]
             pairs = con.execute(
-                "SELECT s.session, c.rowid, d.rowid, c.sport, s.start, s.end FROM sessions s JOIN events c ON c.session=s.session AND +c.kind='connect' "
+                "SELECT s.session, c.rowid, d.rowid, c.sport, c.h, d.h FROM sessions s JOIN events c ON c.session=s.session AND +c.kind='connect' "
                 "JOIN events d ON d.session=s.session AND +d.kind='closed' WHERE s.session IN (%s) AND s.folded IS NULL "
                 "AND c.src='cowrie' AND d.src='cowrie' AND c.ip=s.ip AND d.ip=s.ip AND c.ts=s.start AND d.ts=s.end AND c.a IS s.proto "
                 "AND c.b IS CAST(s.port AS TEXT) AND d.a IS CAST(s.duration AS TEXT) AND d.b IS NULL AND d.sport IS NULL AND d.rowid<>? AND c.rowid<>? "
-                "AND (SELECT COUNT(*) FROM events x WHERE x.session=s.session AND +x.kind IN ('connect','closed'))=2" % ",".join("?" * len(part)),
-                part + [newest, newest]).fetchall()
+                "AND c.h GLOB ? AND d.h GLOB ? AND (SELECT COUNT(*) FROM events x WHERE x.session=s.session AND +x.kind IN ('connect','closed'))=2" % ",".join("?" * len(part)),
+                part + [newest, newest, HEX40, HEX40]).fetchall()
             with con:
                 con.execute("BEGIN IMMEDIATE")
-                con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fold_from',?)", (repr(at),))
-                for sid, c, d, sport, start, end in pairs:       # an import may have changed the session since it was read
-                    if con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=? AND folded IS NULL AND start=? AND end=?",
-                                   (sport, sid, start, end)).rowcount:
-                        con.execute("DELETE FROM events WHERE rowid IN (?,?)", (c, d))
-                        done += 1
+                if con.execute("PRAGMA data_version").fetchone()[0] != seen:
+                    con.rollback()                               # someone wrote since it was read: look again (Codex 130 F5, F9)
+                    continue
+                at, sid0 = to
+                con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fold_pos',?)", (json.dumps([at, sid0]),))
+                for sid, c, d, sport, ch, dh in pairs:
+                    con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=?", (sport, sid))
+                    con.execute("INSERT OR REPLACE INTO folded_ids VALUES(?,?,?)", (sid, bytes.fromhex(ch), bytes.fromhex(dh)))
+                    con.execute("DELETE FROM events WHERE rowid IN (?,?)", (c, d))
+                    done += 1
             if secs:
                 time.sleep(.05)
     finally:
@@ -4621,10 +4701,14 @@ def is_folded(con, x):
     # A line the honeypot sends again (a quiet log keeps its lines for weeks) that is already kept in its session.
     if x[4] not in ("connect", "closed") or not x[5] or x[1] >= time.time() - FOLD_DAYS * 86400:
         return False
-    if con.execute("SELECT 1 FROM sessions WHERE session=? AND folded=1 AND ip=? AND %s=?" % ("start" if x[4] == "connect" else "end"),
-                   (x[5], x[2], x[1])).fetchone():
-        return True
-    # Or that was, and went back among the events under another id (Codex 130 F2).
+    f = con.execute(FOLDED_SQL, (x[5],)).fetchone()
+    if f:
+        cid = f["c"] if x[4] == "connect" else f["d"]
+        if cid:
+            return cid.hex() == x[0]
+        own = (f["start"], f["proto"], f["port"]) if x[4] == "connect" else (f["end"], f["dur"], None)
+        return f["ip"] == x[2] and own == (x[1], x[6], x[7])
+    # Or that was, by 1.3.0, and went back among the events under another id.
     return con.execute("SELECT 1 FROM events WHERE h=? AND ip=? AND ts=?", (unfold_hash(x[5], x[4]), x[2], x[1])).fetchone() is not None
 
 
@@ -4850,20 +4934,19 @@ def store(con, rows):
         # The export can still send such lines after a restart, when the in-memory skip set starts empty.
         cutoff = time.time() - RETENTION_DAYS * 86400
         rows = [r for r in rows if r[1] >= cutoff]
-    rows = [r for r in rows if not is_folded(con, r)]
     if not rows:
         retry_seen(con)
         return 0
-    before = con.total_changes
     # New works from a saved position, so lines from a failed update are picked up by the next one. No position yet (first
     # run after an upgrade), or one above the highest rowid (rows deleted, rowids may be reused): start from here. Saved in
     # the same transaction as the events, so a crash in between cannot lose them, and decided under the write lock, so
     # another writer cannot have moved it in the meantime.
-    sess = {r[5] for r in rows if r[5]}
-    ips = {r[2] for r in rows}
     # One transaction: events and their totals are saved together. One bad session or IP must not stop the whole sync.
     with con:
         con.execute("BEGIN IMMEDIATE")
+        rows = [r for r in rows if not is_folded(con, r)]      # under the lock: folding may run at the same time (Codex 130 F9)
+        sess = {r[5] for r in rows if r[5]}
+        ips = {r[2] for r in rows}
         top = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]
         done = get_meta(con, "seen_rowid")
         if not done or not done.isdigit() or int(done) > top:
@@ -4874,6 +4957,8 @@ def store(con, rows):
         inserted = con.total_changes - before
         if inserted:
             count_events(con, top)
+            if min(r[1] for r in rows) < time.time() - FOLD_DAYS * 86400:
+                con.execute("DELETE FROM meta WHERE k='fold_pos'")
         for fn, keys in ((recompute_session, sess), (recompute_ip, ips)):
             for k in keys:
                 try:
@@ -5049,6 +5134,13 @@ def meta_json(con, k, kind):
     except ValueError:
         v = None
     return v if isinstance(v, kind) else kind()
+
+
+def meta_float(con, k):
+    try:
+        return float(get_meta(con, k, "0") or 0)
+    except ValueError:
+        return 0.0
 
 
 def sync_budget(con, rows, now=None):
@@ -5255,6 +5347,7 @@ def retention(con):
         con.execute("DELETE FROM mails WHERE h NOT IN (SELECT h FROM events)")
         con.execute("DELETE FROM webhits WHERE h NOT IN (SELECT h FROM events)")
         con.execute("DELETE FROM sessions WHERE end < ?", (cutoff,))
+        con.execute("DELETE FROM folded_ids WHERE session NOT IN (SELECT session FROM sessions)")
         con.execute("DELETE FROM logins WHERE expires < ?", (time.time(),))
         for sid in touched:              # a session across the limit keeps only its newer events: count again
             recompute_session(con, sid)
@@ -7853,7 +7946,7 @@ def export_ip(ip):
     e = con.execute("SELECT * FROM enrich WHERE ip=?", (ip,)).fetchone()
     f = con.execute("SELECT * FROM flags WHERE ip=?", (ip,)).fetchone()
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ") if t else None
-    evs = con.execute("SELECT ts, src, kind, session, a, b, sport FROM events_all WHERE ip=? ORDER BY ts", (ip,)).fetchall()
+    evs = con.execute("SELECT ts, src, kind, session, a, b, sport FROM events_all WHERE ip=? ORDER BY ts, (kind='closed') - (kind='connect')", (ip,)).fetchall()
     sess = con.execute("SELECT * FROM sessions WHERE ip=? ORDER BY start", (ip,)).fetchall()
     nb = nb_get(con, ip)
     return {
@@ -11415,6 +11508,39 @@ def need_service_user():
         sys.exit("Run this as RavenTrap's own user: runuser -u huginn -- python3 %s ..." % os.path.abspath(__file__))
 
 
+def unfold_db():
+    # Before going back to a version from before 1.3: it only reads the events table (Codex 130 F7). Used by update-huginn.sh.
+    need_service_user()
+    lock = open(os.path.join(DATA, ".running"), "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("RavenTrap is running. Stop it first: systemctl stop huginn")
+    if not os.path.exists(DB_PATH):
+        return
+    init_db()
+    con = connect()
+    n = con.execute("SELECT COUNT(*) FROM sessions WHERE folded=1").fetchone()[0]
+    st = os.statvfs(DATA)
+    if st.f_bavail * st.f_frsize < n * 2000:
+        sys.exit("Not enough free disk: needs about %.0f MB. Nothing was changed." % (n * 2000 / 1048576))
+    con.execute("PRAGMA cache_size=-300000")
+    try:
+        while True:
+            part = con.execute("SELECT session FROM sessions WHERE folded=1 LIMIT 5000").fetchall()
+            if not part:
+                break
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                for x in part:
+                    unfold_session(con, x["session"])
+        con.execute("DELETE FROM meta WHERE k='fold_pos'")
+        con.commit()
+    except sqlite3.Error as e:
+        sys.exit("Not finished: %s. The database is still whole." % e)
+    print("%s sessions have their connect and disconnect lines back." % num(n))
+
+
 def compact_db():
     # Folds old sessions and rewrites the database without its free pages. Needs the service stopped: nothing can be written meanwhile.
     need_service_user()
@@ -11650,6 +11776,8 @@ if __name__ == "__main__":
             sys.exit("No backup made: %s" % e)
     elif cmd == "compact":
         compact_db()
+    elif cmd == "unfold":
+        unfold_db()
     elif cmd == "restore-db" and len(sys.argv) == 3:
         restore_db(sys.argv[2])
     else:
