@@ -1,4 +1,4 @@
-# 1.3: Inside, tripwire ports for the LAN. Real sockets on loopback, with the "this machine itself" filter opened for the test.
+# 1.4: Inside, tripwire ports for the LAN. Real sockets on loopback, with the "this machine itself" filter opened for the test.
 import json, os, socket, threading, time, unittest
 from unittest import mock
 

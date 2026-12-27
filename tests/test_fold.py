@@ -128,6 +128,48 @@ class Fold(unittest.TestCase):
         self.assertEqual(self.state(), want)
         self.assertEqual(self.raw(), 2)
 
+    def test_a_late_second_closed_line_does_not_replace_the_first(self):
+        # Codex 130 F1: compared with a database that never folded anything.
+        late = line("cowrie.session.closed", self.t + 5, "aaaa", duration=5.0)
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        self.add([late])
+        want = self.state()
+        self.wipe()
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        self.assertEqual(app.fold_sessions(self.con), 1)
+        self.add([late])
+        self.assertEqual(self.state(), want)
+        app.fold_sessions(self.con)
+        self.assertEqual(self.state(), want)
+
+    def test_the_same_lines_after_unfolding_are_not_new(self):
+        # Codex 130 F2
+        self.add(session(self.t, "aaaa"))
+        self.newer()
+        app.fold_sessions(self.con)
+        self.add([line("cowrie.client.version", self.t + 60, "aaaa", version="late")])
+        before = self.state()
+        self.assertEqual(self.raw(), 2)
+        self.assertEqual(self.add(session(self.t, "aaaa")), 0)
+        self.assertEqual(self.state(), before)
+
+    def test_retention_inside_a_folded_session(self):
+        # Codex 130 F3: the limit falls between connect and closed; the same as without folding.
+        def run(fold):
+            self.wipe()
+            self.add(session(self.t, "aaaa"))
+            self.newer()
+            if fold:
+                self.assertEqual(app.fold_sessions(self.con), 1)
+            with mock.patch.object(app, "RETENTION_DAYS", (time.time() - self.t - 5) / 86400):
+                app.retention(self.con)
+            return self.state()
+        want = run(False)
+        self.assertEqual(run(True), want)
+        self.assertEqual(want[6], self.t + 12.847)
+
     def test_retention_removes_folded_sessions(self):
         self.add(session(self.t, "aaaa"))
         self.newer()

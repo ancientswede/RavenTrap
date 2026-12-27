@@ -6,13 +6,17 @@
 # keeps history in SQLite, shows a page per attacker IP and serves firewall blocklists.
 # Python standard library only. Copyright (C) 2026 Ancientswede. License: AGPL-3.0-or-later (see LICENSE).
 
-HUGINN_VERSION = "1.3.0"
+HUGINN_VERSION = "1.4.0"
 CHANGELOG = [
-    ('1.3.0', '2026-12-27',
-     'A tripwire for your own network, and a database that grows much slower.\n'
+    ('1.4.0', '2026-12-27',
+     'A tripwire for your own network.\n'
      '- New: Inside. RavenTrap listens on a few ports that nothing at home should use (21, 23, 445, 3389, 5900) and alerts at once when a '
      'device on your network connects. Off by default: Settings, Inside. Nothing to log in to, no new machine, and '
      'the addresses never reach blocklists, lookups or reports. Guide: docs/inside.md\n'
+     '- Fixed (1.3.0): a late or repeated log line for a session older than 35 days could replace or double its connect and disconnect lines.\n'
+     '- Fixed (1.3.0): with a history limit, the first line of a session across that limit stayed until the rest was gone.'),
+    ('1.3.0', '2026-12-27',
+     'A database that grows much slower.\n'
      '- The connect and disconnect lines of Cowrie sessions older than 35 days are kept in the session itself. Nothing is '
      'lost: exports and abuse reports still show every line, and a line that would not come back exactly the same is left alone\n'
      '- New command: app.py compact gives the freed space back to the disk (stop RavenTrap first). Without it the space is '
@@ -2259,7 +2263,7 @@ def fw_tab(con, tbl, none_yet):
                     + tbl('<th>IP</th><th>Country</th><th>Ports</th><th class=num>Knocks</th><th>Last</th>', trow))
 
 
-# ---------------------------------------------------------------- inside: tripwire ports for the LAN (1.3)
+# ---------------------------------------------------------------- inside: tripwire ports for the LAN (1.4)
 # RavenTrap listens on a few TCP ports nothing in the house has a reason to use. A connection is noted and closed at once:
 # nothing is sent, nothing is read, so there is nothing to log in to or to break. Only completed TCP connections count, so
 # the source address is real. The listener and the alerts have a thread each: a slow ntfy must not hold up the ports.
@@ -2649,12 +2653,12 @@ def v_inside():
         note = '<span class="tag">known</span>' if x["known"] else '<span class="tag t-red">scan</span>' if len(ports) >= INSIDE_SCAN else ""
         if inside_public(x["ip"]):
             note += ' <span class="tag t-orange">internet</span>'
-        trs += ('<tr><td>%s<span class=mono>%s</span> %s<div class="muted small mono">%s</div></td><td>%s</td><td class=num>%s</td>'
-                '<td class=nowrap>%s</td><td class=nowrap>%s</td><td>%s</td></tr>'
+        trs += ('<tr><td data-l="Device">%s<span class=mono>%s</span> %s<div class="muted small mono">%s</div></td><td data-l="Ports">%s</td><td class=num data-l="Connections">%s</td>'
+                '<td class=nowrap data-l="First">%s</td><td class=nowrap data-l="Last">%s</td><td>%s</td></tr>'
                 % ("<b>%s</b> " % esc(x["name"]) if x["name"] else "", esc(x["ip"]), note, esc(x["mac"] or ""),
                    esc(", ".join(inside_port_label(p["port"]) for p in ports)), num(x["n"]), esc(fmt_tss(x["f"])) if x["f"] else "–", esc(ago(x["l"])) if x["l"] else "–", act))
     if trs:
-        lst = ('<div class="card"><h3>Devices</h3><div class="scroll tall"><table><thead><tr><th>Device</th><th>Ports</th><th class=num>Connections</th>'
+        lst = ('<div class="card"><h3>Devices</h3><div class="scroll tall"><table class="in-t"><thead><tr><th>Device</th><th>Ports</th><th class=num>Connections</th>'
                '<th>First</th><th>Last</th><th></th></tr></thead><tbody>%s</tbody></table></div></div>' % trs)
     else:
         lst = '<div class="card"><p class="empty">%s</p></div>' % (
@@ -2664,8 +2668,8 @@ def v_inside():
     test = ('<p class="muted small">Try it: open <span class=mono>http://%s:%d</span> on your phone. The page fails, and the phone shows up here. '
             'Your own scanners (nmap, Pi.Alert) show up too: mark them as known. A half-open scan (nmap -sS) is not seen.</p>'
             % (esc("[%s]" % host if ":" in host else host), 5900 if 5900 in ok else ok[-1])) if ok else ""
-    return page("Inside", '<h1>Inside %s</h1><p class="muted">Devices on your own network that connected to a tripwire port.</p>%s%s%s'
-                % (badge, state.replace("sp-usage", "muted small"), test, lst), "/inside")
+    return page("Inside", '<div class="sp in-h"><h1>Inside</h1>%s</div><p class="muted">Devices on your own network that connected to a tripwire port.</p>%s%s%s'
+                % (badge, '<div class="sp in-s">%s</div>' % state.replace("sp-usage", "muted small") if state else "", test, lst), "/inside")
 
 
 IDENTITY_LINE = re.compile(r"^([0-9]{9,11}) ([a-z0-9-]{1,32}) (nas|router) ([A-Za-z0-9 !+._-]{1,48})$")
@@ -4492,13 +4496,32 @@ def run_capped(cmd, timeout, limit):
 
 # ---------------------------------------------------------------- aggregation
 
+def unfold_hash(sid, kind):
+    return hashlib.sha1(("unfold|%s|%s" % (sid, kind)).encode("utf-8", "replace")).hexdigest()
+
+
+def unfold_session(con, sid):
+    # The two lines of a folded session go back among the events as they were. In the caller's transaction.
+    x = con.execute("SELECT ip, start, end, proto, CAST(port AS TEXT) port, CAST(duration AS TEXT) dur, sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
+    if x:
+        for kind, ts, a, b, sport in (("connect", x["start"], x["proto"], x["port"], x["sport"]), ("closed", x["end"], x["dur"], None, None)):
+            con.execute("INSERT OR IGNORE INTO events(h,ts,ip,src,kind,session,a,b,sport) VALUES(?,?,?,'cowrie',?,?,?,?,?)",
+                        (unfold_hash(sid, kind), ts, x["ip"], kind, sid, a, b, sport))
+        con.execute("UPDATE sessions SET folded=NULL WHERE session=?", (sid,))
+
+
 def recompute_session(con, sid):
-    rows = con.execute("SELECT ts,ip,kind,a,b FROM events WHERE session=? ORDER BY ts,rowid", (sid,)).fetchall()
-    fold = con.execute("SELECT sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
+    q = "SELECT ts,ip,kind,a,b FROM events WHERE session=? ORDER BY ts,rowid"
+    rows = con.execute(q, (sid,)).fetchall()
+    fold = con.execute("SELECT ip, start, end, proto, CAST(port AS TEXT) port, CAST(duration AS TEXT) dur, sport FROM sessions WHERE session=? AND folded=1", (sid,)).fetchone()
     if fold:                            # a late line for an old session: its connect and closed lines are in the session row
-        own = con.execute("SELECT ts,ip,kind,a,b FROM events_all WHERE session=? AND src='cowrie' AND kind IN ('connect','closed') "
-                          "ORDER BY kind DESC", (sid,)).fetchall()
-        rows = sorted(own[:1] + rows + own[1:], key=lambda x: x["ts"])
+        if any(x["kind"] in ("connect", "closed") or not fold["start"] <= x["ts"] <= fold["end"] for x in rows):
+            # It changes what the row says about those two (Codex 130 F1): back to stored lines, and count as usual.
+            unfold_session(con, sid)
+            fold, rows = None, con.execute(q, (sid,)).fetchall()
+        else:
+            own = lambda kind, ts, a, b: {"ts": ts, "ip": fold["ip"], "kind": kind, "a": a, "b": b}
+            rows = [own("connect", fold["start"], fold["proto"], fold["port"])] + rows + [own("closed", fold["end"], fold["dur"], None)]
     if not rows:
         con.execute("DELETE FROM sessions WHERE session=?", (sid,))
         return
@@ -4542,13 +4565,7 @@ def recompute_session(con, sid):
                 "logins_fail,cmds,files,tcpip,exploits,cmdhash,tty,termsize) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, ip, start, end, proto, port, version, hassh, dur, lo, lf, c, f, t, x, cmdhash, tty, termsize))
     if fold:
-        if (start, end) == (own[0]["ts"], own[1]["ts"]):
-            con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=?", (fold["sport"], sid))
-        else:                           # the late line is outside the session: its own two lines go back as they were
-            for x, sport in ((own[0], fold["sport"]), (own[1], None)):
-                con.execute("INSERT OR IGNORE INTO events(h,ts,ip,src,kind,session,a,b,sport) VALUES(?,?,?,'cowrie',?,?,?,?,?)",
-                            (hashlib.sha1(("unfold|%s|%s" % (sid, x["kind"])).encode("utf-8", "replace")).hexdigest(),
-                             x["ts"], x["ip"], x["kind"], sid, x["a"], x["b"], sport))
+        con.execute("UPDATE sessions SET folded=1, sport=? WHERE session=?", (fold["sport"], sid))
 
 
 FOLD_SECS = 20                        # at most this long after each sync; a large history takes a day or so the first time
@@ -4604,8 +4621,11 @@ def is_folded(con, x):
     # A line the honeypot sends again (a quiet log keeps its lines for weeks) that is already kept in its session.
     if x[4] not in ("connect", "closed") or not x[5] or x[1] >= time.time() - FOLD_DAYS * 86400:
         return False
-    return con.execute("SELECT 1 FROM sessions WHERE session=? AND folded=1 AND ip=? AND %s=?" % ("start" if x[4] == "connect" else "end"),
-                       (x[5], x[2], x[1])).fetchone() is not None
+    if con.execute("SELECT 1 FROM sessions WHERE session=? AND folded=1 AND ip=? AND %s=?" % ("start" if x[4] == "connect" else "end"),
+                   (x[5], x[2], x[1])).fetchone():
+        return True
+    # Or that was, and went back among the events under another id (Codex 130 F2).
+    return con.execute("SELECT 1 FROM events WHERE h=? AND ip=? AND ts=?", (unfold_hash(x[5], x[4]), x[2], x[1])).fetchone() is not None
 
 
 def events_stored(con):
@@ -5228,6 +5248,8 @@ def retention(con):
     cutoff = time.time() - RETENTION_DAYS * 86400
     with con:
         old_ips = [r[0] for r in con.execute("SELECT ip FROM ips WHERE first < ?", (cutoff,))]
+        for x in con.execute("SELECT session FROM sessions WHERE folded=1 AND start < ? AND end >= ?", (cutoff, cutoff)).fetchall():
+            unfold_session(con, x["session"])            # the limit falls inside it: its first line goes (Codex 130 F3)
         touched = [r[0] for r in con.execute("SELECT DISTINCT session FROM events WHERE ts < ? AND session IS NOT NULL", (cutoff,))]
         con.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM mails WHERE h NOT IN (SELECT h FROM events)")
@@ -10234,6 +10256,8 @@ nav a:hover{background:var(--panel2);text-decoration:none;color:var(--text)}nav 
 .sync.bad::before{background:var(--red)}
 button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--accent);color:#fff;border-radius:6px;padding:6px 14px}
 button.link{background:none;border:0;color:var(--muted);padding:0}button.link:hover{color:var(--text)}
+.sp.in-h,.sp.in-s{margin:0;max-width:none}.sp.in-h{margin-bottom:12px}.sp.in-h h1{margin:0}.in-h{display:flex;align-items:center;gap:12px}
+@media (max-width:760px){.in-t thead{display:none}.in-t tr{display:block;padding:8px 0;border-bottom:1px solid var(--line)}.in-t td,.in-t td.num{display:block;border:0;padding:3px 0;text-align:left}.in-t td[data-l]:not(:first-child)::before{content:attr(data-l) ": ";color:var(--muted)}}
 .in-f{display:inline-flex;gap:6px;margin:2px 6px 2px 0;align-items:center}.in-f input[name=name]{width:130px;padding:3px 8px}
 .btn-s{padding:3px 10px;font-size:12px;background:var(--panel2);color:var(--text)}.btn-s.danger{color:var(--red)}
 input,select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 9px}
