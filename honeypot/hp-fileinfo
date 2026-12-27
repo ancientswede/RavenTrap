@@ -91,13 +91,22 @@ def family(b):
     return ""
 
 
+def addresses(m):
+    # An IP_RE match as it can be written: the address and, when it has one, address:port.
+    ip = m.group(1).decode()
+    return {ip, ip + ":" + m.group(2).decode()} if m.group(2) else {ip}
+
+
 def iocs(b):
     out, seen = [], set()
+    known = set()              # addresses already in the list, whole: 1.2.3.4 is not in 1.2.3.40
     for m in URL_RE.finditer(b):
         u = m.group(0).decode("ascii", "replace").rstrip(".,;'\")")
         if u not in seen:
             seen.add(u)
             out.append(u)
+            for a in IP_RE.finditer(u.encode()):
+                known |= addresses(a)
             if len(out) >= MAX_IOCS:       # attacker data: stop at the limit, a file can hold millions of these
                 return out
     for m in IP_RE.finditer(b):
@@ -109,8 +118,9 @@ def iocs(b):
         if not a.is_global:
             continue
         v = ip + (":" + m.group(2).decode() if m.group(2) else "")
-        if v not in out and not any(v in u for u in out):
+        if v not in known:
             out.append(v)
+            known |= addresses(m)
         if len(out) >= MAX_IOCS:
             break
     return out[:MAX_IOCS]
@@ -143,7 +153,7 @@ def main():
             # Name + size + whole-second mtime gave a second file with the same name the first one's SHA (Codex rc2 M17).
             ident = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
             c = cache.get(p)
-            if c and c.get("v") == 6 and c.get("ident") == ident:
+            if c and c.get("v") == 7 and c.get("ident") == ident:
                 continue
             if time.monotonic() - started > TIME_BUDGET:     # keep what is done; the next export carries on
                 continue
@@ -171,9 +181,9 @@ def main():
             sha = h.hexdigest()                       # also for hash-named files: the content decides, not the name
             cache[p] = {"sha": sha, "src": "redir" if n.startswith("redir") else "download", "size": st.st_size, "mtime": int(st.st_mtime), "type": typ, "arch": arch,
                         "packed": b"UPX!" in b[:4096] or b"UPX!" in b[-4096:], "iocs": found_iocs,
-                        "family": found_family, "v": 6, "ident": ident}
+                        "family": found_family, "v": 7, "ident": ident}
             changed = True
-    for k in [k for k, v in cache.items() if v.get("v") != 6]:    # entries from before v6 (keyed by bare name)
+    for k in [k for k, v in cache.items() if v.get("v") != 7]:    # entries from an older version: analysed again
         del cache[k]
         changed = True
     if changed:

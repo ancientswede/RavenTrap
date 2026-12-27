@@ -97,6 +97,14 @@ class FileInfo(unittest.TestCase):
         self.assertNotIn("10.0.0.1", out)
         self.assertNotIn("8.8.4.4", out)      # already part of a URL
 
+    def test_iocs_similar_addresses(self):
+        # An address whose text is part of another one's is still an address of its own.
+        out = fileinfo.iocs(b"http://18.8.4.4:8080/a 8.8.4.4 1.2.3.40 1.2.3.4 9.9.9.9:8080 9.9.9.9:80 18.8.4.4:80")
+        self.assertEqual(out, ["http://18.8.4.4:8080/a", "8.8.4.4", "1.2.3.40", "1.2.3.4", "9.9.9.9:8080", "9.9.9.9:80", "18.8.4.4:80"])
+        # The same address again, with or without its port, is not listed twice.
+        self.assertEqual(fileinfo.iocs(b"http://8.8.4.4:8080/a 8.8.4.4:8080 8.8.4.4 1.2.3.4:23 1.2.3.4:23 1.2.3.4 http://9.9.9.9. 9.9.9.9"),
+                         ["http://8.8.4.4:8080/a", "http://9.9.9.9", "1.2.3.4:23"])
+
 
 class ExportSymlinks(unittest.TestCase):
     # hp-export runs as root. A log replaced by a symlink (to /etc/shadow, say) must never be followed.
