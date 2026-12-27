@@ -12,6 +12,12 @@ services:
       - "${HUGINN_WEB_PORT:-8095}:8095"
       # Firewall log (Settings, Firewall log; docs/firewall-log.md): uncomment to let your router send syslog here.
       # - "5514:5514/udp"
+      # Tripwire ports for your own network (Settings, Inside; docs/inside.md): uncomment the ones you use.
+      # - "21:21"
+      # - "23:23"
+      # - "445:445"
+      # - "3389:3389"
+      # - "5900:5900"
     volumes:
       - huginn-data:/data
     read_only: true

@@ -84,6 +84,7 @@ RavenTrap also comes as a **Debian package** and a **Docker image**. All of it, 
 | [Install](docs/install.md) | Requirements, quick start, Debian package, Docker, manual install, ports to forward |
 | [Personas, bait and the web trap](docs/honeypot.md) | How the honeypot looks real, and how RavenTrap sees who takes the bait |
 | [Using the blocklists](docs/blocklists.md) | Feed formats, firewall examples, the score |
+| [Inside](docs/inside.md) | Tripwire ports that notice a hacked device on your own network |
 | [Firewall log](docs/firewall-log.md) | Your router's blocked connections by syslog: setup for UniFi, OPNsense, pfSense, MikroTik, OpenWrt and Linux |
 | [Notifications, IDS, DNS and metrics](docs/integrations.md) | ntfy, Suricata, your own DNS resolver, Prometheus/Grafana, JSON logs |
 | [Running RavenTrap](docs/operations.md) | Updating, database backups, logs and disk space, uninstall, demo, commands |

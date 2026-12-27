@@ -9,7 +9,10 @@
 HUGINN_VERSION = "1.3.0"
 CHANGELOG = [
     ('1.3.0', '2026-12-27',
-     'A database that grows much slower.\n'
+     'A tripwire for your own network, and a database that grows much slower.\n'
+     '- New: Inside. RavenTrap listens on a few ports that nothing at home should use (21, 23, 445, 3389, 5900) and alerts at once when a '
+     'device on your network connects. Off by default: Settings, Inside. Nothing to log in to, no new machine, and '
+     'the addresses never reach blocklists, lookups or reports. Guide: docs/inside.md\n'
      '- The connect and disconnect lines of Cowrie sessions older than 35 days are kept in the session itself. Nothing is '
      'lost: exports and abuse reports still show every line, and a line that would not come back exactly the same is left alone\n'
      '- New command: app.py compact gives the freed space back to the disk (stop RavenTrap first). Without it the space is '
@@ -454,6 +457,7 @@ CHANGELOG = [
 
 import base64
 import contextlib
+import errno
 import fcntl
 import functools
 import getpass
@@ -468,6 +472,7 @@ import os
 import re
 import secrets
 import select
+import selectors
 import shutil
 import socket
 import statistics
@@ -773,6 +778,11 @@ CREATE TABLE IF NOT EXISTS files(sha TEXT PRIMARY KEY, src TEXT, size INTEGER, t
 CREATE TABLE IF NOT EXISTS seen(kind TEXT, key TEXT, observed REAL, ip TEXT, session TEXT, ex TEXT, n INTEGER DEFAULT 1,
   PRIMARY KEY(kind, key));
 CREATE INDEX IF NOT EXISTS seen_obs ON seen(observed);
+-- Inside (tripwire ports for the LAN). Kept apart from everything about attackers: never in ips, feeds, lookups, reports or exports.
+CREATE TABLE IF NOT EXISTS inside_hits(ip TEXT, day TEXT, port INTEGER, n INTEGER, first REAL, last REAL, PRIMARY KEY(ip, day, port));
+CREATE INDEX IF NOT EXISTS inside_last ON inside_hits(last);
+CREATE TABLE IF NOT EXISTS inside_dev(ip TEXT PRIMARY KEY, mac TEXT, name TEXT, known INTEGER DEFAULT 0, known_mac TEXT,
+  told REAL DEFAULT 0, alerted REAL DEFAULT 0, told_ports INTEGER DEFAULT 0);   -- told: the newest connection an alert covered
 CREATE TABLE IF NOT EXISTS gaps(start REAL PRIMARY KEY, end REAL);
 CREATE TABLE IF NOT EXISTS web_identities(ts REAL PRIMARY KEY, id TEXT, kind TEXT, label TEXT);
 CREATE TABLE IF NOT EXISTS webhits(h TEXT PRIMARY KEY, ip TEXT, ts REAL, level TEXT, type TEXT, cve TEXT, sev INTEGER, rule TEXT, robots INTEGER, reply TEXT);
@@ -2247,6 +2257,415 @@ def fw_tab(con, tbl, none_yet):
                     + tbl('<th>Port</th><th>Service</th><th class=num>IPs</th><th class=num>Knocks</th><th>Last</th>', prow)
                     + '<h3 class="sp-gap">Most knocks</h3>'
                     + tbl('<th>IP</th><th>Country</th><th>Ports</th><th class=num>Knocks</th><th>Last</th>', trow))
+
+
+# ---------------------------------------------------------------- inside: tripwire ports for the LAN (1.3)
+# RavenTrap listens on a few TCP ports nothing in the house has a reason to use. A connection is noted and closed at once:
+# nothing is sent, nothing is read, so there is nothing to log in to or to break. Only completed TCP connections count, so
+# the source address is real. The listener and the alerts have a thread each: a slow ntfy must not hold up the ports.
+INSIDE_PORTS = (21, 23, 445, 3389, 5900)
+INSIDE_MAX_PORTS = 20
+INSIDE_QUIET = 3600                   # at most one alert an hour for the same device...
+INSIDE_SCAN = 3                       # ...plus one more when it turns out to try this many ports
+INSIDE_SETTLE = 3.0                   # seconds to let a scan reach the other ports before the first alert
+INSIDE_GAP = 30                       # seconds between two messages, whatever happens
+INSIDE_KEEP = 90                      # days
+INSIDE_MAX_DEV = 2000                 # addresses per write and in the table: IPv6 gives one machine as many as it likes
+INSIDE_RETRY = 15                     # seconds between attempts to open a port that could not be opened
+INSIDE_STARTED = time.time()
+INSIDE_STOP = threading.Event()       # only tests set it
+_inside_wake = threading.Event()
+
+
+def inside_ports(v):
+    # "21, 23 445" or [21, 23] -> sorted unique ports, or None when something in it is not a port.
+    items = v if isinstance(v, (list, tuple)) else [x for x in re.split(r"[\s,;]+", str(v or "").strip()) if x]
+    out = set()
+    for x in items:
+        x = str(x)
+        if not (x.isascii() and x.isdigit() and len(x) < 6 and 0 < int(x) < 65536):
+            return None
+        out.add(int(x))
+    return sorted(out)
+
+
+def inside_settings(con):
+    st = meta_json(con, "inside", dict)
+    ports = inside_ports(st.get("ports") or [])
+    since = st.get("since")
+    return {"on": st.get("on") is True, "ports": (ports or list(INSIDE_PORTS))[:INSIDE_MAX_PORTS],
+            "since": float(since) if isinstance(since, (int, float)) else 0.0}
+
+
+def inside_open(host, port):
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if fam == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s.bind((host, port))
+        s.listen(128)
+        s.setblocking(False)
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def inside_addr(a):
+    # The connecting address in one form, or None for this machine talking to itself.
+    try:
+        ip = ipaddress.ip_address(str(a).split("%")[0])
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return None if ip.is_loopback or ip.is_unspecified else str(ip)
+
+
+def inside_macs():
+    # Hardware addresses this machine knows (same network only, IPv4). Empty when it cannot be read.
+    out = {}
+    try:
+        with open("/proc/net/arp", encoding="ascii", errors="replace") as f:
+            for line in f.read(1 << 20).splitlines()[1:]:
+                x = line.split()
+                if len(x) >= 4 and re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", x[3].lower()) and x[3] != "00:00:00:00:00:00":
+                    out[x[0]] = x[3].lower()
+    except OSError:
+        pass
+    return out
+
+
+def inside_store(con, hits):
+    # hits: {(ip, day, port): [n, first, last]}
+    macs = inside_macs()
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        have = con.execute("SELECT COUNT(*) FROM inside_dev").fetchone()[0]
+        for (ip, day, port), (n, first, last) in hits.items():
+            mac = macs.get(ip)
+            d = con.execute("SELECT mac, known, known_mac FROM inside_dev WHERE ip=?", (ip,)).fetchone()
+            if not d:
+                if have >= INSIDE_MAX_DEV:
+                    continue
+                have += 1
+                con.execute("INSERT INTO inside_dev(ip, mac) VALUES(?,?)", (ip, mac))
+            elif mac:
+                con.execute("UPDATE inside_dev SET mac=? WHERE ip=?", (mac, ip))
+                if d["known"] and d["known_mac"] and d["known_mac"] != mac:
+                    # Another machine has this address now: being known was about the old one.
+                    con.execute("UPDATE inside_dev SET known=0, known_mac=NULL, name=NULL, alerted=0, told_ports=0 WHERE ip=?", (ip,))
+                elif d["known"] and not d["known_mac"]:
+                    con.execute("UPDATE inside_dev SET known_mac=? WHERE ip=?", (mac, ip))
+            con.execute("INSERT INTO inside_hits(ip, day, port, n, first, last) VALUES(?,?,?,?,?,?) ON CONFLICT(ip, day, port) DO UPDATE SET "
+                        "n=n+excluded.n, first=MIN(first, excluded.first), last=MAX(last, excluded.last)", (ip, day, port, n, first, last))
+
+
+def inside_set_state(con, ok, bad):
+    set_meta(con, "inside_state", json.dumps({"started": INSIDE_STARTED, "ok": sorted(ok), "bad": {str(p): e for p, e in bad.items()}}))
+
+
+def inside_state(con):
+    # What this process really listens on: ([ports], {port: why not}).
+    st = meta_json(con, "inside_state", dict)
+    if st.get("started") != INSIDE_STARTED or not isinstance(st.get("bad"), dict) or not isinstance(st.get("ok"), list):
+        return [], {}
+    return [p for p in st["ok"] if type(p) is int], {int(p): str(e) for p, e in st["bad"].items() if p.isdigit()}
+
+
+def inside_loop():
+    while not INSIDE_STOP.is_set():
+        try:
+            inside_listen()
+        except Exception as e:
+            log("error", "inside_loop", repr(e))
+            INSIDE_STOP.wait(10)
+
+
+def inside_listen():
+    con, sel = connect(), selectors.DefaultSelector()
+    socks, bad, hits, tried, conf_at, shown = {}, {}, {}, 0.0, None, None
+    host = (os.environ.get("HUGINN_INSIDE_BIND", "").strip() or BIND or "0.0.0.0").strip("[]")
+
+    def close(port):
+        sel.unregister(socks[port])
+        socks.pop(port).close()
+    try:
+        while not INSIDE_STOP.is_set():
+            mono = time.monotonic()
+            if conf_at is None or mono - conf_at >= 3:       # turning it on or off, or other ports, needs no restart
+                conf_at = mono
+                conf = inside_settings(con)
+                want = set(conf["ports"]) - {PORT} if conf["on"] else set()
+                for port in set(socks) - want:
+                    close(port)
+                bad = {p: e for p, e in bad.items() if p in want}
+                new = want - set(socks) - set(bad)
+                if bad and mono - tried >= INSIDE_RETRY:
+                    new, tried = want - set(socks), mono
+                for port in sorted(new):
+                    try:
+                        socks[port] = inside_open(host, port)
+                        sel.register(socks[port], selectors.EVENT_READ, port)
+                        bad.pop(port, None)
+                    except OSError as e:
+                        bad[port] = "denied" if e.errno in (errno.EACCES, errno.EPERM) else "in use" if e.errno == errno.EADDRINUSE else str(e)[:80]
+                        tried = mono
+                state = (sorted(socks), dict(bad))
+                if state != shown:
+                    inside_set_state(con, *state)
+                    shown = state
+                    log("info", "inside_listen", ports=sorted(socks), failed=dict(bad))
+            if not socks:
+                INSIDE_STOP.wait(1.0)
+            else:
+                for key, _ in sel.select(1.0):
+                    for _i in range(100):                    # then the next port gets its turn
+                        try:
+                            c, addr = key.fileobj.accept()
+                        except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+                            break
+                        except OSError as e:                 # out of file handles, most likely
+                            log("warning", "inside_accept", repr(e), port=key.data)
+                            INSIDE_STOP.wait(1.0)
+                            break
+                        c.close()
+                        ip, now = inside_addr(addr[0]), time.time()
+                        k = (ip, utc_day(now), key.data)
+                        if ip and (k in hits or len(hits) < INSIDE_MAX_DEV * 2):
+                            h = hits.setdefault(k, [0, now, now])
+                            h[0], h[2] = h[0] + 1, now
+            if hits:
+                try:
+                    inside_store(con, hits)
+                    hits = {}
+                    _inside_wake.set()
+                except sqlite3.Error as e:                   # kept for the next round
+                    log("error", "inside_store", repr(e))
+                    if con.in_transaction:
+                        con.rollback()
+    finally:
+        for port in list(socks):
+            close(port)
+        sel.close()
+        try:
+            inside_set_state(con, [], {})
+        except sqlite3.Error:
+            pass
+        con.close()
+
+
+def inside_news(con, now):
+    # Devices to tell about: [(ip, name, ports, newest connection)]. Known ones never.
+    out = []
+    for d in con.execute("SELECT d.ip, d.name, d.told, d.alerted, d.told_ports, MAX(h.last) l FROM inside_dev d JOIN inside_hits h USING(ip) "
+                         "WHERE d.known=0 GROUP BY d.ip HAVING l>d.told").fetchall():
+        fresh = not 0 <= now - d["alerted"] < INSIDE_QUIET                # a clock set back does not silence it
+        # Within the hour: also the ports of the alert itself, so 1 + 2 more ports is a scan of 3.
+        ports = [x[0] for x in con.execute("SELECT DISTINCT port FROM inside_hits WHERE ip=? AND last>? ORDER BY port",
+                                           (d["ip"], d["told"] if fresh else min(d["told"], d["alerted"] - 60)))]
+        if fresh or d["told_ports"] < INSIDE_SCAN <= len(ports):
+            out.append((d["ip"], d["name"], ports, d["l"]))
+    return out
+
+
+def inside_public(ip):
+    return ipaddress.ip_address(ip).is_global
+
+
+def inside_message(news):
+    lines = []
+    for ip, name, ports, _last in sorted(news, key=lambda x: (-len(x[2]), x[0]))[:8]:
+        lines.append("%s%s: %s%s" % (ip, " (%s)" % name if name else "", ", ".join(inside_port_label(p) for p in ports[:8]),
+                                     " +%d" % (len(ports) - 8) if len(ports) > 8 else ""))
+    if len(news) > 8:
+        lines.append("+%d more" % (len(news) - 8))
+    if any(inside_public(x[0]) for x in news):
+        lines.append("An address from the internet got here: check your router for a port forward to RavenTrap")
+    scan = any(len(x[2]) >= INSIDE_SCAN for x in news)
+    return "\n".join(lines), "RavenTrap: %s" % ("a device on your network is scanning" if scan else "tripwire touched on your network"), 5 if scan else 4
+
+
+def inside_alert(con, now=None):
+    # Sends what is new. True when done (or nothing to do), False when it has to be tried again.
+    now = now or time.time()
+    news = inside_news(con, now)
+    if not news:
+        return True
+    if NTFY_URL and settings(con)["notify"]:
+        try:
+            ntfy_post(*inside_message(news))
+        except Exception as e:
+            set_meta(con, "ntfy_error", "%s %s" % (fmt_ts(now), str(e)[:120]))
+            return False
+    # Also without ntfy: turning it on later must not send old news.
+    with con:
+        con.executemany("UPDATE inside_dev SET told=?, alerted=?, told_ports=? WHERE ip=?", [(last, now, len(ports), ip) for ip, _n, ports, last in news])
+    return True
+
+
+def inside_alert_loop():
+    con = connect()
+    wait = 5.0
+    while not INSIDE_STOP.is_set():
+        try:
+            if _inside_wake.wait(wait):
+                _inside_wake.clear()
+                INSIDE_STOP.wait(INSIDE_SETTLE)
+            had = bool(inside_news(con, time.time()))
+            ok = inside_alert(con)
+            if had:
+                INSIDE_STOP.wait(INSIDE_GAP if ok else 60)
+            wait = 30.0
+        except Exception as e:
+            log("error", "inside_alert", repr(e))
+            if con.in_transaction:
+                con.rollback()
+            INSIDE_STOP.wait(30)
+    con.close()
+
+
+def inside_problem(con, now=None):
+    # On, but a port is not open. Some patience first: the ports below 1024 need a command on the machine.
+    now = now or time.time()
+    conf = inside_settings(con)
+    if not conf["on"] or now - max(conf["since"], INSIDE_STARTED) < 900:
+        return ""
+    ok, bad = inside_state(con)
+    if bad:
+        return "Inside cannot listen on TCP %s" % ", ".join("%d (%s)" % (p, e) for p, e in sorted(bad.items()))
+    return "" if ok else "Inside is on but not listening"
+
+
+def inside_retention(con):
+    keep = min(INSIDE_KEEP, RETENTION_DAYS) if RETENTION_DAYS > 0 else INSIDE_KEEP
+    with con:
+        con.execute("DELETE FROM inside_hits WHERE last < ?", (time.time() - keep * 86400,))
+        con.execute("DELETE FROM inside_dev WHERE known=0 AND ip NOT IN (SELECT ip FROM inside_hits)")
+
+
+def inside_port_label(p):
+    name = fw_service("TCP", p)
+    return "%d%s" % (p, " (%s)" % name if name else "")
+
+
+INSIDE_CMD = ("mkdir -p /etc/systemd/system/huginn.service.d && printf '[Service]\\nAmbientCapabilities=CAP_NET_BIND_SERVICE\\n"
+              "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\\n' > /etc/systemd/system/huginn.service.d/inside.conf && "
+              "systemctl daemon-reload && systemctl restart huginn")
+
+
+def inside_status(con):
+    # (badge, text) for Settings and the Inside page.
+    conf = inside_settings(con)
+    if not conf["on"]:
+        return sp_status("Off"), ""
+    ok, bad = inside_state(con)
+    if not ok and not bad:
+        return sp_status("Starting"), '<p class="sp-usage">Starting to listen (within a few seconds).</p>'
+    out = '<p class="sp-usage">Listening on TCP %s</p>' % esc(", ".join(inside_port_label(p) for p in ok)) if ok else ""
+    denied = sorted(p for p, e in bad.items() if e == "denied")
+    if denied:
+        out += ('<div class="sp-notice"><b>Not allowed to listen on %s.</b><p>Ports below 1024 need one more permission. Run this once as root on '
+                'the RavenTrap machine:</p><pre class="fw-sample">%s</pre></div>' % (esc(", ".join(map(str, denied))), esc(INSIDE_CMD)))
+    other = sorted((p, e) for p, e in bad.items() if e != "denied")
+    if other:
+        out += ('<div class="sp-notice"><b>Cannot listen on %s.</b><p>Something else on this machine may use the port. Leave it out in Settings.</p></div>'
+                % esc(", ".join("%d (%s)" % x for x in other)))
+    return (sp_status("Partly listening" if ok else "Cannot listen", "warn") if bad else sp_status("Listening", "on")), out
+
+
+def inside_card(flash):
+    con = db()
+    conf = inside_settings(con)
+    badge, state = inside_status(con)
+    return ('<div class="sp-panel"><div class="sp-ph"><h3>Tripwire ports</h3>%s</div>%s'
+            '<p>A hacked phone, camera or computer looks around on your own network. RavenTrap opens a few ports that nothing at home should '
+            'use, and tells you when a device connects.</p>%s'
+            '<form method=post action="/settings/inside"><label class="sp-check"><input type=checkbox name=on value=1%s> Listen on this network</label>'
+            '<label class="sp-label" for="inside-ports">TCP ports</label><input id="inside-ports" name=ports class="sp-wide" maxlength=200 value="%s">'
+            '<p class="sp-help">Usual: %s. Leave out ports this machine uses itself. Never forward them in your router.</p>'
+            '<div class="sp-foot"><button>Save tripwire ports</button></div></form>'
+            '<p class="sp-help">Connections are noted and closed: no login, no fake system. Addresses stay here and never reach blocklists, lookups or '
+            'reports. %s</p></div>'
+            % (badge, flash("inside"), state, " checked" if conf["on"] else "", esc(", ".join(map(str, conf["ports"]))),
+               ", ".join(map(str, INSIDE_PORTS)), '<a href="/inside">See devices</a>' if conf["on"] else
+               "" if NTFY_URL else "Set up ntfy to get the alerts."))
+
+
+def inside_save(f):
+    ports = inside_ports(f.get("ports"))
+    if ports is None:
+        return "Ports are numbers from 1 to 65535, with a comma between."
+    if not ports:
+        return "Choose at least one port, for example %s." % ", ".join(map(str, INSIDE_PORTS))
+    if len(ports) > INSIDE_MAX_PORTS:
+        return "At most %d ports." % INSIDE_MAX_PORTS
+    if PORT in ports:
+        return "Port %d is RavenTrap's web page. Leave it out." % PORT
+    on, con = f.get("on") == "1", db()
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        old = inside_settings(con)
+        same = on and old["on"] and old["ports"] == ports
+        con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('inside',?)",
+                    (json.dumps({"on": on, "ports": ports, "since": old["since"] if same else time.time()}),))
+    return ""
+
+
+def inside_device(f):
+    # The buttons on the Inside page. False when the device is not there (any more).
+    ip, do, con = (f.get("ip") or "")[:60], f.get("do"), db()
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        d = con.execute("SELECT mac FROM inside_dev WHERE ip=?", (ip,)).fetchone()
+        if not d or do not in ("known", "alert", "forget"):
+            return False
+        if do == "known":
+            con.execute("UPDATE inside_dev SET known=1, known_mac=?, name=? WHERE ip=?", (d["mac"], clean((f.get("name") or "").strip(), 40) or None, ip))
+        elif do == "alert":
+            # From now on: what it did while it was known is not news.
+            con.execute("UPDATE inside_dev SET known=0, known_mac=NULL, told=?, alerted=0, told_ports=0 WHERE ip=?", (time.time(), ip))
+        else:
+            con.execute("DELETE FROM inside_hits WHERE ip=?", (ip,))
+            con.execute("DELETE FROM inside_dev WHERE ip=?", (ip,))
+    return True
+
+
+def v_inside():
+    con = db()
+    conf = inside_settings(con)
+    badge, state = inside_status(con)
+    rows = con.execute("SELECT d.ip, d.name, d.mac, d.known, COALESCE(SUM(h.n),0) n, MIN(h.first) f, MAX(h.last) l FROM inside_dev d LEFT JOIN inside_hits h USING(ip) "
+                       "GROUP BY d.ip ORDER BY d.known, l DESC LIMIT 200").fetchall()
+    trs = ""
+    for x in rows:
+        ports = con.execute("SELECT port, SUM(n) n FROM inside_hits WHERE ip=? GROUP BY port ORDER BY port", (x["ip"],)).fetchall()
+        hid = '<form method=post action="/inside/device" class="in-f"><input type=hidden name=ip value="%s">' % esc(x["ip"])
+        act = (hid + '<button class="btn-s" name=do value=alert>Alert again</button></form>') if x["known"] else (
+            hid + '<input name=name maxlength=40 placeholder="Name" aria-label="Name of this device" value="%s"><button class="btn-s" name=do value=known>Known, no alerts</button></form>' % esc(x["name"] or ""))
+        act += hid + '<button class="btn-s danger" name=do value=forget>Forget</button></form>'
+        note = '<span class="tag">known</span>' if x["known"] else '<span class="tag t-red">scan</span>' if len(ports) >= INSIDE_SCAN else ""
+        if inside_public(x["ip"]):
+            note += ' <span class="tag t-orange">internet</span>'
+        trs += ('<tr><td>%s<span class=mono>%s</span> %s<div class="muted small mono">%s</div></td><td>%s</td><td class=num>%s</td>'
+                '<td class=nowrap>%s</td><td class=nowrap>%s</td><td>%s</td></tr>'
+                % ("<b>%s</b> " % esc(x["name"]) if x["name"] else "", esc(x["ip"]), note, esc(x["mac"] or ""),
+                   esc(", ".join(inside_port_label(p["port"]) for p in ports)), num(x["n"]), esc(fmt_tss(x["f"])) if x["f"] else "–", esc(ago(x["l"])) if x["l"] else "–", act))
+    if trs:
+        lst = ('<div class="card"><h3>Devices</h3><div class="scroll tall"><table><thead><tr><th>Device</th><th>Ports</th><th class=num>Connections</th>'
+               '<th>First</th><th>Last</th><th></th></tr></thead><tbody>%s</tbody></table></div></div>' % trs)
+    else:
+        lst = '<div class="card"><p class="empty">%s</p></div>' % (
+            "Nothing has touched the ports. That is how it should be." if conf["on"] else 'Off. Turn it on under <a href="/settings#inside">Settings, Inside</a>.')
+    host = urllib.parse.urlsplit(getattr(_local, "base", "") or "").hostname or "this machine"
+    ok = inside_state(con)[0] if conf["on"] else []
+    test = ('<p class="muted small">Try it: open <span class=mono>http://%s:%d</span> on your phone. The page fails, and the phone shows up here. '
+            'Your own scanners (nmap, Pi.Alert) show up too: mark them as known. A half-open scan (nmap -sS) is not seen.</p>'
+            % (esc("[%s]" % host if ":" in host else host), 5900 if 5900 in ok else ok[-1])) if ok else ""
+    return page("Inside", '<h1>Inside %s</h1><p class="muted">Devices on your own network that connected to a tripwire port.</p>%s%s%s'
+                % (badge, state.replace("sp-usage", "muted small"), test, lst), "/inside")
 
 
 IDENTITY_LINE = re.compile(r"^([0-9]{9,11}) ([a-z0-9-]{1,32}) (nas|router) ([A-Za-z0-9 !+._-]{1,48})$")
@@ -4794,6 +5213,7 @@ def retention(con):
         con.execute("DELETE FROM capped_seen WHERE ts < ?", (time.time() - CAPPED_SEEN_DAYS * 86400,))
         con.execute("DELETE FROM ids_seen WHERE ts < ?", (time.time() - IDS_MAX_AGE - 86400,))
     fw_retention(con)
+    inside_retention(con)
     if RETENTION_DAYS == 0:          # keep the whole history
         con.execute("PRAGMA optimize")
         return
@@ -5033,7 +5453,7 @@ def health_label(key):
         port = key.split(":", 1)[1]
         name = PERSONA.get(int(port)) if port.isdigit() else None
         return "Cowrie port %s%s" % (port, " (%s)" % name if name else "")
-    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log", "ids_rules": "Suricata rules",
+    return {"canary": "OpenCanary", "traps": "hp-traps", "endlessh": "endlessh tarpit", "fw": "Firewall log", "inside": "Inside", "ids_rules": "Suricata rules",
             "budget": "Daily limit", "blocklist": "Blocklist size", "disk": "Data disk"}.get(key, key)
 
 
@@ -5081,6 +5501,9 @@ def health_check(con, now=None):
     fwp = fw_problem(con, now)
     if fwp:
         issues["fw"] = fwp
+    inp = inside_problem(con, now)
+    if inp:
+        issues["inside"] = inp
     idp = ids_rules_problem(con, now)
     if idp:
         issues["ids_rules"] = idp
@@ -6157,7 +6580,7 @@ def page(title, body, active="/"):
     # used the bait", and pruning old attackers in the same sync can hide one. It is a flourish: ntfy and New are the record.
     newest_file = con.execute("SELECT COALESCE(MAX(observed), 0) FROM seen WHERE kind='file'").fetchone()[0]
     took, read = con.execute("SELECT COALESCE(SUM(','||tags||',' LIKE '%,took-bait,%'), 0), COALESCE(SUM(','||tags||',' LIKE '%,read-bait,%'), 0) FROM ips").fetchone()
-    nav = "".join('<a href="%s"%s>%s%s</a>' % (h, ' class="on"' if h == active else "", esc(t), badge if h == "/new" else "") for h, t in NAV)
+    nav = "".join('<a href="%s"%s>%s%s</a>' % (h, ' class="on"' if h == active else "", esc(t), badge if h == "/new" else "") for h, t in NAV + ([("/inside", "Inside")] if inside_settings(con)["on"] else []))
     return ("<!doctype html><html lang=en%s><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>%s · %s</title><link rel=icon type=image/png sizes=32x32 href='/static/icon-32.png'><link rel=apple-touch-icon href='/static/icon-180.png'><link rel=stylesheet href='/static/app.css?v=%s'>"
@@ -9133,6 +9556,7 @@ SETTINGS_SECTIONS = [("appearance", "Appearance", "Make RavenTrap feel familiar.
                      ("honeypot", "Honeypot", "Control the message shown at logout."),
                      ("lookups", "Lookups", "Enrich captured files and attacker addresses."),
                      ("firewall", "Firewall log", "See who knocks on your router."),
+                     ("inside", "Inside", "Notice a hacked device on your own network."),
                      ("metrics", "Metrics", "Connect your monitoring tools."),
                      ("about", "About", "Version, source and support.")]
 # Confirmation per ?ok= code: (section it belongs to, text). Unknown codes show nothing.
@@ -9158,8 +9582,9 @@ SETTINGS_OK = {"1": ("", "Settings saved."), "appearance": ("appearance", "Appea
                "moff": ("metrics", "Metrics are off."), "mtok": ("metrics", "New metrics token. Update it in Prometheus."),
                "byeon": ("honeypot", "Logout message is on."), "byeoff": ("honeypot", "Logout message is off."),
                "idson": ("honeypot", "Suricata is starting. Loading the rules takes about a minute."), "idsoff": ("honeypot", "Suricata is off."),
-               "abuse": ("abuse", "Saved."), "fwon": ("firewall", "Saved. Point your router's syslog at RavenTrap."), "fwoff": ("firewall", "Saved. The firewall log is off; what was collected stays.")}
-SETTINGS_ANCHORS = {"appearance", "views", "notifications", "honeypot", "virustotal", "malwarebazaar", "greynoise", "httpbl", "netblock", "dronebl", "spamhaus", "tor", "abuse", "firewall", "metrics", "about"}
+               "abuse": ("abuse", "Saved."), "fwon": ("firewall", "Saved. Point your router's syslog at RavenTrap."), "fwoff": ("firewall", "Saved. The firewall log is off; what was collected stays."),
+               "inon": ("inside", "Saved. The ports open within a few seconds."), "inoff": ("inside", "Saved. The tripwire ports are closed; what was collected stays.")}
+SETTINGS_ANCHORS = {"appearance", "views", "notifications", "honeypot", "virustotal", "malwarebazaar", "greynoise", "httpbl", "netblock", "dronebl", "spamhaus", "tor", "abuse", "firewall", "inside", "metrics", "about"}
 # Settings-only wording for shared lists (the keys and the labels on other pages stay as they are).
 CARD_LABELS = {"hero": "Summary banner"}
 COL_LABELS = {"cc": "Country code", "sessions": "Sessions", "cmds": "Commands"}
@@ -9198,7 +9623,7 @@ def v_settings(ok="", err="", at=""):
         top += '<p class="sp-err" role="alert">%s</p>' % esc(err)
     elif err:
         # The error itself stands at its form further down; up here only where to find it.
-        names = {"virustotal": "VirusTotal", "malwarebazaar": "MalwareBazaar", "greynoise": "GreyNoise", "httpbl": "Project Honey Pot", "netblock": "Netblocks", "dronebl": "DroneBL", "spamhaus": "Spamhaus", "tor": "Tor exit nodes", "abuse": "Abuse reports", "firewall": "Firewall log", "honeypot": "Logout message",
+        names = {"virustotal": "VirusTotal", "malwarebazaar": "MalwareBazaar", "greynoise": "GreyNoise", "httpbl": "Project Honey Pot", "netblock": "Netblocks", "dronebl": "DroneBL", "spamhaus": "Spamhaus", "tor": "Tor exit nodes", "abuse": "Abuse reports", "firewall": "Firewall log", "inside": "Inside", "honeypot": "Logout message",
                  "notifications": "Notifications"}
         top += '<p class="sp-err">Not saved. <a href="#err-%s">See %s</a>.</p>' % (at, esc(names.get(at, at)))
 
@@ -9281,6 +9706,7 @@ def v_settings(ok="", err="", at=""):
     honeypot = section("honeypot", flash("honeypot") + honeypot_card() + ids_card())
     lookups = section("lookups", lookups_card(flash, at, err) + report_card(flash))
     firewall = section("firewall", fw_card(flash))
+    inside = section("inside", inside_card(flash))
     metrics = section("metrics", flash("metrics") + metrics_card())
     about = section("about", (
         '<div class="sp-panel"><div class="sp-ph"><h3>RavenTrap %s</h3></div>'
@@ -9293,8 +9719,8 @@ def v_settings(ok="", err="", at=""):
     body = ('<div class="sp"><div class="sp-head"><div><h1>Settings</h1><p>Your workspace, notifications and integrations.</p></div>'
             '<p class="sp-rule">Each button applies only to its own form.</p></div>%s'
             '<div class="sp-layout"><nav class="sp-nav" aria-label="Settings sections"><div class="sp-cap">On this page</div>'
-            '<div class="sp-items">%s</div></nav><div class="sp-main">%s%s%s%s%s%s%s%s</div></div></div>'
-            % (top, nav, appearance, views, notifications, honeypot, lookups, firewall, metrics, about))
+            '<div class="sp-items">%s</div></nav><div class="sp-main">%s%s%s%s%s%s%s%s%s</div></div></div>'
+            % (top, nav, appearance, views, notifications, honeypot, lookups, firewall, inside, metrics, about))
     return page("Settings", body, "/settings")
 
 
@@ -9808,6 +10234,7 @@ nav a:hover{background:var(--panel2);text-decoration:none;color:var(--text)}nav 
 .sync.bad::before{background:var(--red)}
 button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--accent);color:#fff;border-radius:6px;padding:6px 14px}
 button.link{background:none;border:0;color:var(--muted);padding:0}button.link:hover{color:var(--text)}
+.in-f{display:inline-flex;gap:6px;margin:2px 6px 2px 0;align-items:center}.in-f input[name=name]{width:130px;padding:3px 8px}
 .btn-s{padding:3px 10px;font-size:12px;background:var(--panel2);color:var(--text)}.btn-s.danger{color:var(--red)}
 input,select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 9px}
 main{max-width:2200px;margin:0 auto;padding:22px 24px 60px}
@@ -10496,6 +10923,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(cred_check(db(), m.group(1))), "application/json")
         if path == "/campaigns":
             return self.send(200, v_campaigns(qs))
+        if path == "/inside":
+            return self.send(200, v_inside())
         m = (re.fullmatch(r"/campaign/(script|hassh|file)/([0-9a-f]{8,64})", path) or re.fullmatch(r"/campaign/(web)/([a-z0-9_]{1,60})", path)
              or re.fullmatch(r"/campaign/(ids)/([1-9][0-9]{0,9})", path))
         if m:
@@ -10599,6 +11028,13 @@ class Handler(BaseHTTPRequestHandler):
             if e:
                 return self.send(400, v_settings(at="firewall", err=e))
             return self.redirect(settings_url("fwon" if f.get("on") == "1" else "fwoff"))
+        if path == "/settings/inside":
+            f = self.form()
+            e = inside_save(f)
+            return self.send(400, v_settings(at="inside", err=e)) if e else self.redirect(settings_url("inon" if f.get("on") == "1" else "inoff"))
+        if path == "/inside/device":
+            inside_device(self.form())
+            return self.redirect("/inside")
         if path == "/settings/virustotal":
             key = (self.form().get("key") or "").strip().lower()
             if not VT_KEY_RE.fullmatch(key):
@@ -11070,6 +11506,8 @@ def serve():
         threading.Thread(target=enrich_loop, daemon=True, name="enrich").start()
     threading.Thread(target=backup_loop, daemon=True, name="backup").start()
     threading.Thread(target=fw_loop, daemon=True, name="firewall").start()
+    threading.Thread(target=inside_loop, daemon=True, name="inside").start()
+    threading.Thread(target=inside_alert_loop, daemon=True, name="inside-alert").start()
     if ":" in BIND:                     # HUGINN_BIND=:: or an IPv6 address (Codex rc2 M19)
         HuginnServer.address_family = socket.AF_INET6
     srv = HuginnServer((BIND, PORT), Handler)
