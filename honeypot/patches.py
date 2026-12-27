@@ -55,11 +55,10 @@ def patch(path, pairs):
     for old, _new in pairs:
         if s.count(old) != 1:
             return 1
-    open(path + ".orig", "w").write(s)
+    out = s
     for old, new in pairs:
-        s = s.replace(old, new)
-    open(path, "w").write(s)
-    return 0
+        out = out.replace(old, new)
+    return write_group({path: (s, out)})      # also replaces a .orig that root left behind on an old install
 
 
 FREE_UPSTREAM = 'self.fs.file_contents("/proc/meminfo")'

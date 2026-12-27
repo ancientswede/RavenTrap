@@ -123,6 +123,19 @@ class Anchors(unittest.TestCase):
             open(p, "w").write("x = 1\n")
             self.assertEqual(fn(p), 1)
 
+    def test_free_replaces_an_old_backup_copy(self):
+        # Honeypots installed before 0.26 have a free.py.orig owned by root: it is replaced, never written through.
+        p, other = os.path.join(self.dir, "free.py"), os.path.join(self.dir, "other")
+        body = "class C:\n    def f(self):\n" + patches.FREE_OLD + "\n                    pass\n        except OSError:\n            pass\n" + patches.FREE_OLD2 + "\n"
+        open(p, "w").write(body)
+        open(other, "w").write("untouched")
+        os.symlink(other, p + ".orig")
+        self.assertEqual(patches.cowrie_free(p), 0)
+        self.assertEqual(open(other).read(), "untouched")
+        self.assertEqual(open(p + ".orig").read(), body)
+        self.assertIn("Huginn patch", open(p).read())
+        self.assertEqual(patches.cowrie_free(p), 3)
+
     def test_exec_goes_before_cowries_own_check(self):
         # Cowrie from 2026-12-17 on: its own silent start returns early, so ours has to come first or nothing is logged.
         p = os.path.join(self.dir, "g.py")
