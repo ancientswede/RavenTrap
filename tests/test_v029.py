@@ -123,6 +123,18 @@ class Anchors(unittest.TestCase):
             open(p, "w").write("x = 1\n")
             self.assertEqual(fn(p), 1)
 
+    def test_exec_goes_before_cowries_own_check(self):
+        # Cowrie from 2026-12-17 on: its own silent start returns early, so ours has to come first or nothing is logged.
+        p = os.path.join(self.dir, "g.py")
+        body = ("def x(self, path, name, prefix):\n    if True:\n        if True:\n            if True:\n                if True:\n" + patches.EXEC_OLD2
+                + "                if is_native_elf(path):\n                    return\n                run_script_file(\n                    self, path)\n")
+        open(p, "w").write(body)
+        self.assertEqual(patches.cowrie_exec(p), 0)
+        s = open(p).read()
+        self.assertTrue(0 < s.index("if hp_exec_sim(self, path, name)") < s.index("if is_native_elf("))
+        self.assertEqual(s.count("if hp_exec_sim("), 1)
+        self.assertEqual(patches.cowrie_exec(p), 3)
+
 
 class Huginn(unittest.TestCase):
     def setUp(self):

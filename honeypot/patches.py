@@ -494,6 +494,11 @@ EXEC_NEW = ('                    self.exit_code = 126\n'
             '                if hp_exec_sim(self, path, name):\n'
             '                    return\n'
             '                run_script_file(\n')
+# Cowrie from 2026-12-17 on starts such a program silently by itself, but does not log its arguments and hash: ours goes first.
+EXEC_OLD2 = ('                    self.exit_code = 126\n'
+             '                    return\n'
+             '                # A program built for this machine starts. What it would print\n')
+EXEC_NEW2 = EXEC_NEW.replace('                run_script_file(\n', '                # A program built for this machine starts. What it would print\n')
 EXEC_HELPER = '\n\n# Huginn exec helper v1. Nothing is ever executed: an uploaded program for this persona\'s CPU "runs" silently (exit 0), and\n# the attempt is logged with its arguments and hash. Wrong CPU keeps upstream\'s "cannot execute binary file", as a real box.\nimport hashlib as hp_hashlib\n\nHP_ELF_MACHINES = {"aarch64": {183}, "x64": {62, 3}, "x86": {3}, "arm": {40}, "mips": {8}, "ppc": {20, 21}}\n\n\ndef hp_exec_sim(cmd, path, name):\n    try:\n        data = cmd.fs.file_contents(path)\n    except Exception:\n        return False\n    if not isinstance(data, bytes) or len(data) < 20 or data[:4] != b"\\x7fELF":\n        return False\n    machine = int.from_bytes(data[18:20], "little" if data[5] == 1 else "big")\n    try:\n        arch = str(cmd.protocol.user.server.arch or "")\n    except Exception:\n        arch = ""\n    family = next((k for k in HP_ELF_MACHINES if k in arch), "")\n    if machine not in HP_ELF_MACHINES.get(family, set()):\n        return False\n    try:\n        cmd.protocol.events.dispatch(\n            "cowrie.session.hp-exec",\n            "huginn: simulated run of %(path)s",\n            path=str(path)[:300],\n            args=" ".join(str(a) for a in cmd.args)[:500],\n            shasum=hp_hashlib.sha256(data).hexdigest(),\n            arch=arch,\n        )\n    except Exception:\n        pass\n    cmd.exit_code = 0\n    return True\n'
 
 # Optional, off by default: a short note when a real login logs out (exit/logout), see hp_goodbye.
@@ -534,7 +539,8 @@ def cowrie_wget(path):
 
 
 def cowrie_exec(path):
-    return patch_append(path, "Huginn exec v1", EXEC_OLD, EXEC_NEW, EXEC_HELPER)
+    rc = patch_append(path, "Huginn exec v1", EXEC_OLD, EXEC_NEW, EXEC_HELPER)
+    return patch_append(path, "Huginn exec v1", EXEC_OLD2, EXEC_NEW2, EXEC_HELPER) if rc == 1 else rc
 
 
 def cowrie_goodbye(srcdir):
