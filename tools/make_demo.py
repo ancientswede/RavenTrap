@@ -295,6 +295,20 @@ fwbuf.newest = NOW - 40
 app.set_meta(con, "fw", json.dumps({"on": True, "port": 5514, "senders": ["192.168.1.1/32"], "keep": 90, "bl": False, "bl_min": 20, "since": NOW - 7 * 86400}))
 app.fw_store(con, fwbuf, NOW)
 # The honeypot's own report (hp-export ##STATUS), so Settings shows the switches instead of "not reported".
+# Inside: a made-up camera that scans, a phone that tried one port, and the owner's own scanner. Locally administered hardware addresses.
+app.set_meta(con, "inside", json.dumps({"on": True, "ports": list(app.INSIDE_PORTS), "since": NOW - 7 * 86400}))
+app.inside_set_state(con, app.INSIDE_PORTS, {})
+with con:
+    for ip_, mac_, name_, known_, hits_ in (
+            ("192.168.1.34", "02:00:00:00:00:22", None, 0, ((21, 1, 1500), (23, 6, 1440), (445, 3, 1462), (3389, 1, 1490), (5900, 1, 1495))),
+            ("192.168.1.52", "02:00:00:00:00:34", None, 0, ((445, 2, 93000),)),
+            ("192.168.1.10", "02:00:00:00:00:0a", "Network scanner", 1, tuple((p_, 7, 20000) for p_ in app.INSIDE_PORTS))):
+        con.execute("INSERT INTO inside_dev(ip, mac, name, known, known_mac, last) VALUES(?,?,?,?,?,?)",
+                    (ip_, mac_, name_, known_, mac_ if known_ else None, NOW - min(h_[2] for h_ in hits_)))
+        for port_, n_, ago_ in hits_:
+            last_ = NOW - ago_
+            con.execute("INSERT INTO inside_hits(ip, day, port, n, first, last) VALUES(?,?,?,?,?,?)",
+                        (ip_, app.utc_day(last_), port_, n_, last_ - (6 * 86400 if known_ else 40 * (n_ - 1)), last_))
 app.set_meta(con, "hp_status", json.dumps({"at": NOW, "items": {"patch:goodbye": True, "option:goodbye": False, "option:suricata": True,
                                                                "running:suricata": True}}))
 app.store_files(con, [{"sha": f["sha"], "src": "redir" if "script" in f["type"] else "download", "size": f["size"], "type": f["type"],
@@ -447,7 +461,7 @@ def link(m):
         target = path[1:] + ".html"
     elif path == "/engagement" and not qs.get("v"):
         target = "engagement.html" if qs.get("days", "14") == "14" else "engagement-%s.html" % qs.get("days")
-    elif path in ("/new", "/personas", "/receipt", "/campaigns", "/files", "/creds", "/blocklist", "/settings", "/help"):
+    elif path in ("/new", "/personas", "/receipt", "/campaigns", "/files", "/creds", "/blocklist", "/settings", "/help", "/inside"):
         target = path[1:] + ".html"
     elif path.startswith("/static/"):
         target = path[1:]
@@ -492,6 +506,7 @@ app._local.h12 = False
 save("index.html", fix(app.v_overview()))
 save("new.html", fix(app.v_new({})))
 save("personas.html", fix(app.v_personas()))
+save("inside.html", fix(app.v_inside()).replace("http://this machine:", "http://raventrap:"))
 save("receipt.html", fix(app.v_receipt({"days": "7"})))
 save("ips.html", fix(app.v_ips({"days": "30"})))
 total = con.execute("SELECT COUNT(*) FROM ips WHERE last>=?", (NOW - 30 * 86400,)).fetchone()[0]
