@@ -193,6 +193,22 @@ class Upload(unittest.TestCase):
         bad = type("S", (), {"_setAttrs": lambda self, p, a: 1 / 0})()
         F(bad, "/root/.17").setAttrs({"permissions": 0o644})             # never an error to the client
 
+    def test_shared_file_tree(self):
+        # Cowrie from 2026-12-28 on: getfile() may return an entry that other sessions share. Only the private copy is changed.
+        old = patches.UPLOAD["shell/fs.py"][0][0]
+        body = self.read("shell/fs.py").replace(old, patches.FS_CLOSE_NEW)
+        body += "\n    def _private_entry(self, path):\n        self.own = list(self.nodes[path])\n        return self.own\n"
+        open(os.path.join(self.dir, "shell/fs.py"), "w").write(body)
+        self.assertEqual(patches.cowrie_upload(self.dir), 0)
+        self.assertEqual(patches.cowrie_upload(self.dir), 3)
+        saved = os.path.join(self.dir, "abc123")
+        open(saved, "w").write("x")
+        shared = ["downloads/sftp_tmp", 10]
+        fs = self.load("shell/fs.py")["HoneyPotFilesystem"]({"/root/.16": shared}, {7: "/root/.16"})
+        fs.close(7, saved)
+        self.assertEqual(fs.own, [saved, 10])
+        self.assertEqual(shared, ["downloads/sftp_tmp", 10])
+
     def test_write_group_is_all_or_nothing(self):
         from unittest import mock
         a, b = os.path.join(self.dir, "a.py"), os.path.join(self.dir, "b.py")

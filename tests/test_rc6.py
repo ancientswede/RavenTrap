@@ -153,7 +153,8 @@ class UploadPatchUpstream(unittest.TestCase):
             body = "".join(old for old, _new in pairs)
             if upstream and rel in patches.UPLOAD_UPSTREAM:
                 sign, rest = patches.UPLOAD_UPSTREAM[rel]
-                body = sign + "\n" + "".join(old for old, _new in rest)
+                anchors = "".join(old for old, _new in rest)
+                body = anchors if sign in anchors else sign + "\n" + anchors
             files[rel] = body          # just the anchors: compile() is mocked below
         for rel, body in files.items():
             p = os.path.join(d, rel)

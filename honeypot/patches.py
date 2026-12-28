@@ -440,10 +440,15 @@ def cowrie_ping(path):
 # Where a file already has upstream's version, only what upstream still lacks is applied (nothing, or for scp the check
 # of the file name). Older Cowrie gets the whole patch as before.
 SCP_NAME_CHECK = UPLOAD["commands/scp.py"][1]
+# From 2026-12-28 (#40947) sessions share one file tree and update_realfile takes a path. The entry to change must then come
+# from _private_entry: writing to what getfile() returns would show one attacker's file to every other session.
+FS_CLOSE_NEW = "        self.update_realfile(self.filenames[fd], shasumfile)\n"
+FS_CLOSE_PATCH = UPLOAD["shell/fs.py"][0][1].replace("self.getfile(self.filenames[fd])", "self._private_entry(self.filenames[fd])")
 UPLOAD_UPSTREAM = {
     "shell/server.py": ("        if self.fs is not None:\n            return\n        self.fs = fs.HoneyPotFilesystem(self.arch, home)\n", []),
     "shell/session.py": ("if self.avatar.temporary and not self.server.fs.exists(self.avatar.home):", []),
     "commands/scp.py": ("self.target_file = args[0]", [SCP_NAME_CHECK]),
+    "shell/fs.py": (FS_CLOSE_NEW, [(FS_CLOSE_NEW, FS_CLOSE_PATCH)]),
 }
 
 
