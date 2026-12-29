@@ -110,13 +110,27 @@ class Weekly(unittest.TestCase):
 
 class HeatMap(unittest.TestCase):
     def test_grid(self):
+        # Brings its own attacker: the result must not depend on which tests ran before this one.
         con = app.connect()
-        grid = app.heatmap(con)
-        self.assertEqual((len(grid), len(grid[0])), (7, 24))
-        self.assertGreater(sum(map(sum, grid)), 0)
+        start = int(NOW // 3600) * 3600 - 2 * 86400
+        at = datetime.fromtimestamp(start, app.TZ)
+        try:
+            app._heat_cache.clear()
+            before = [r[:] for r in app.heatmap(con)]
+            for i, ts in enumerate((start + 60, start + 120)):         # twice in the same hour: one attacker
+                con.execute("INSERT INTO events(h,ts,ip,src,kind) VALUES(?,?,'198.51.100.95','cowrie','connect')", ("heat%d" % i, ts))
+            app._heat_cache.clear()
+            grid = app.heatmap(con)
+        finally:
+            con.rollback()
+            app._heat_cache.clear()
+        self.assertEqual((len(grid), {len(r) for r in grid}), (7, {24}))
+        before[at.weekday()][at.hour] += 1
+        self.assertEqual(grid, before)                                 # the right day and hour, and nothing else
         html = app.heat_html(grid)
         self.assertEqual(html.count('class="hm-row"'), 7)
         self.assertNotIn("style=", html)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM events WHERE ip='198.51.100.95'").fetchone()[0], 0)
 
 
 class SettingsUpgrade(unittest.TestCase):
