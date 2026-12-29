@@ -811,6 +811,10 @@ CREATE TABLE IF NOT EXISTS asname(asn TEXT PRIMARY KEY, checked REAL, name TEXT)
 CREATE TABLE IF NOT EXISTS tor(ip TEXT PRIMARY KEY, first REAL, last REAL);
 CREATE TABLE IF NOT EXISTS torp(ip TEXT, first REAL, last REAL, PRIMARY KEY(ip, first));
 CREATE TABLE IF NOT EXISTS shared(sha TEXT PRIMARY KEY, ts REAL);
+
+CREATE TABLE IF NOT EXISTS iplists(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, enabled INTEGER DEFAULT 1, created REAL, fetched REAL, count INTEGER DEFAULT 0, etag TEXT, last_modified TEXT, error TEXT, wait_until REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS iplist_ips(list_id INTEGER NOT NULL, ip TEXT NOT NULL, PRIMARY KEY(list_id, ip)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS iplist_ips_ip ON iplist_ips(ip);
 CREATE TABLE IF NOT EXISTS mails(h TEXT PRIMARY KEY, mail_from TEXT, subject TEXT, rcpts TEXT, helo TEXT, size INTEGER, sample TEXT);
 CREATE TABLE IF NOT EXISTS ids(ip TEXT, sid INTEGER, day TEXT, proto TEXT, port INTEGER, n INTEGER, first REAL, last REAL, sev INTEGER,
   sig TEXT, cat TEXT, PRIMARY KEY(ip, sid, day, proto, port));
@@ -3628,6 +3632,169 @@ def tor_refresh(con, force=False):
     set_meta(con, "tor_count", len(listed))
     set_meta(con, "tor_error", "")
     return len(listed)
+
+
+
+# ---------------------------------------------------------------- plain-text IP lists (1.5, issue #1)
+# Generic "this IP appears on a plain-text list" tag. NetAPI's compromised-IPs list is the first example (credited in
+# Settings / docs, CC BY 4.0). Tag only: never changes the score. Lists are fetched over HTTPS and may use
+# If-Modified-Since; a 304 means nothing changed.
+IPLIST_GAP = 3600                 # hourly refresh
+IPLIST_MAX_BYTES = 4_000_000
+IPLIST_MAX_ADDRS = 100_000
+IPLIST_MIN_ADDRS = 1
+IPLIST_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,29}\Z")
+IPLIST_EXAMPLE_NAME = "netapi"
+IPLIST_EXAMPLE_URL = "https://netapi.com/api2/netapi-compromised-ips.txt"
+IPLIST_EXAMPLE_HOME = "https://netapi.com/compromised-ips/"
+
+
+def iplist_name_ok(name):
+    name = str(name or "").strip().lower()
+    if not IPLIST_NAME_RE.fullmatch(name):
+        return None
+    if name in TAG_HELP or name in {"block", "allow", "research"} or name in set(PERSONA.values()):
+        return None
+    return name
+
+
+def iplist_url_ok(url):
+    url = str(url or "").strip()
+    if not url.lower().startswith("https://"):
+        return None
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        return None
+    return url
+
+
+def iplist_rows(con=None):
+    con = con or db()
+    return [dict(r) for r in con.execute("SELECT * FROM iplists ORDER BY name").fetchall()]
+
+
+def iplist_get(con, list_id):
+    r = con.execute("SELECT * FROM iplists WHERE id=?", (int(list_id),)).fetchone()
+    return dict(r) if r else None
+
+
+def iplist_parse(text):
+    out = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tok = line.split(None, 1)[0].split(",", 1)[0].strip()
+        try:
+            a = ipaddress.ip_address(tok)
+        except ValueError:
+            continue
+        if a.is_global:
+            out.add(str(a))
+    return out
+
+
+def iplist_match_tags(con, ip):
+    rows = con.execute("SELECT l.name FROM iplist_ips x JOIN iplists l ON l.id=x.list_id WHERE x.ip=? AND l.enabled=1 ORDER BY l.name", (ip,)).fetchall()
+    return [r[0] for r in rows]
+
+
+def iplist_tag_help(con=None):
+    con = con or db()
+    out = {}
+    for r in con.execute("SELECT name, url FROM iplists WHERE enabled=1").fetchall():
+        host = urllib.parse.urlsplit(r["url"] or "").hostname or "list"
+        out[r["name"]] = 'On plain-text IP list "%s" (%s).' % (r["name"], host)
+    return out
+
+
+def iplist_recompute_affected(con, names, ips=None):
+    want = {iplist_name_ok(n) or str(n).strip().lower() for n in names}
+    want.discard("")
+    affected = set(ips or [])
+    for name in want:
+        affected.update(r[0] for r in con.execute("SELECT ip FROM ips WHERE (','||COALESCE(tags,'')||',') LIKE ?",
+                                                  ("%," + name + ",%",)).fetchall())
+    with con:
+        for ip in affected:
+            recompute_ip(con, ip)
+
+
+def iplist_fetch(url, last_modified=None):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/plain, text/*;q=0.9, */*;q=0.1"})
+    if last_modified:
+        req.add_header("If-Modified-Since", last_modified)
+    try:
+        with api_urlopen(req, timeout=30) as r:
+            status = getattr(r, "status", 200)
+            if status == 304:
+                return 304, None, r.headers.get("Last-Modified") or last_modified
+            raw = r.read(IPLIST_MAX_BYTES + 1)
+            lm = r.headers.get("Last-Modified") or last_modified
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return 304, None, e.headers.get("Last-Modified") or last_modified
+        raise
+    if len(raw) > IPLIST_MAX_BYTES:
+        raise OSError("the list was larger than %d bytes" % IPLIST_MAX_BYTES)
+    return 200, raw.decode("utf-8", "replace"), lm
+
+
+def iplist_refresh_one(con, row, force=False):
+    row = dict(row)
+    if not row.get("enabled"):
+        return None
+    if not ENRICH:
+        return None
+    now = time.time()
+    if not force and now - float(row.get("fetched") or 0) < IPLIST_GAP - 300:
+        return None
+    if not force and float(row.get("wait_until") or 0) > now:
+        return None
+    url = row["url"]
+    try:
+        status, body, lm = iplist_fetch(url, row.get("last_modified") or None)
+    except Exception as e:
+        with con:
+            con.execute("UPDATE iplists SET wait_until=?, error=? WHERE id=?", (now + 3600, "%s %s" % (fmt_ts(now), str(e)[:160]), row["id"]))
+        return None
+    if status == 304:
+        with con:
+            con.execute("UPDATE iplists SET fetched=?, wait_until=0, error='', last_modified=COALESCE(?, last_modified) WHERE id=?",
+                        (now, lm, row["id"]))
+        return row.get("count")
+    listed = iplist_parse(body or "")
+    if len(listed) < IPLIST_MIN_ADDRS or len(listed) > IPLIST_MAX_ADDRS:
+        msg = "the list held %d usable addresses" % len(listed)
+        with con:
+            con.execute("UPDATE iplists SET wait_until=?, error=? WHERE id=?", (now + 3600, "%s %s" % (fmt_ts(now), msg), row["id"]))
+        return None
+    old = {r[0] for r in con.execute("SELECT ip FROM iplist_ips WHERE list_id=?", (row["id"],)).fetchall()}
+    with con:
+        con.execute("DELETE FROM iplist_ips WHERE list_id=?", (row["id"],))
+        con.executemany("INSERT OR IGNORE INTO iplist_ips(list_id, ip) VALUES(?,?)", [(row["id"], ip) for ip in listed])
+        con.execute("UPDATE iplists SET fetched=?, count=?, last_modified=?, error='', wait_until=0 WHERE id=?",
+                    (now, len(listed), lm, row["id"]))
+    affected = old | listed
+    known = set()
+    if affected:
+        vals = tuple(affected)
+        known.update(r[0] for r in con.execute("SELECT ip FROM ips WHERE ip IN (%s)" % ",".join("?" * len(vals)), vals).fetchall())
+    known.update(r[0] for r in con.execute("SELECT ip FROM ips WHERE (','||COALESCE(tags,'')||',') LIKE ?",
+                                           ("%," + row["name"] + ",%",)).fetchall())
+    with con:
+        for ip in known:
+            recompute_ip(con, ip)
+    return len(listed)
+
+
+def iplist_refresh(con, force=False):
+    for row in iplist_rows(con):
+        iplist_refresh_one(con, row, force=force)
+
 
 
 # ---------------------------------------------------------------- netblocks (Team Cymru, 0.47)
